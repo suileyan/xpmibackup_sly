@@ -52,23 +52,64 @@ public class SmbFileHelp {
             var pass = cfg.optString("smb_pass", "");
             this.backupPath = cfg.optString("backup_path", "");
 
+            // 建连分四个阶段，各自计时+独立错误码：SMB 层的超时很容易被误读成"网络不通"，
+            // 只有分清卡在哪一段才能给出正确解释（issue #SMB-VPN：60s 超时被当成"包没走 VPN"，
+            // 实际是 TREE_CONNECT 挂住，前三步都成功了）。
+            var phase = "tcp";
+            // 局部引用：final 字段未赋值时 catch 里不能读它
+            com.hierynomus.smbj.session.Session established = null;
             try {
                 LogHelp.i(TAG, "SMB connecting " + server + ":" + port + " share=" + shareName);
-                var config = SmbConfig.builder().build();
+                // 默认 60s 太长：SMB 层问题会让用户白等一分钟还不知道卡在哪
+                var config = SmbConfig.builder()
+                        .withTimeout(SMB_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                        .withTransactTimeout(SMB_TIMEOUT_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
+                        .build();
                 var client = new SMBClient(config);
+
+                var t = System.currentTimeMillis();
+                // 这一步同时包含 TCP 握手与 NEGOTIATE 往返（smbj 未拆开）
                 this.connection = client.connect(server, port);
+                LogHelp.i(TAG, "SMB stage tcp+negotiate ok " + (System.currentTimeMillis() - t) + "ms");
+
+                phase = "auth";
+                t = System.currentTimeMillis();
                 this.session = this.connection.authenticate(new AuthenticationContext(user, pass.toCharArray(), ""));
+                established = this.session;
+                LogHelp.i(TAG, "SMB stage session ok " + (System.currentTimeMillis() - t) + "ms");
+
+                phase = "tree";
+                t = System.currentTimeMillis();
                 this.share = (DiskShare) session.connectShare(shareName);
+                LogHelp.i(TAG, "SMB stage tree ok " + (System.currentTimeMillis() - t) + "ms share=" + shareName);
                 LogHelp.i(TAG, "SMB connected " + server + ":" + port + " share=" + shareName);
             } catch (Exception e) {
                 // 只记录服务器/端口/共享名，密码与用户名绝不落日志
-                LogHelp.e(TAG, "SMB connect failed: " + server + ":" + port + " share=" + shareName, e);
+                LogHelp.e(TAG, "SMB connect failed at stage=" + phase + " target=" + server + ":" + port
+                        + " share=" + shareName, e);
                 // 附稳定错误码（ERR_SMB_*），供 UI 层映射为本地化提示（共享不存在/无权限等）
                 var code = smbErrorCode(e);
-                // Android 17+ 本地网络保护（HIGH-23）：targetSdk 37 进程默认阻止局域网访问。
-                // 连接类失败 + 局域网地址时升级为专项错误码，UI 层提示可能被系统拦截（避免误报用"可能"措辞）
-                // 注意：错误码仅含字母数字（UI 层按 isLetterOrDigit 截取），不得带下划线
-                if ("ERR_SMB_CONNECT".equals(code) && isLocalNetworkBlockPossible(server)) {
+                if ("ERR_SMB_CONNECT".equals(code)) {
+                    // 协议层没给出具体码 → 按失败阶段细分
+                    switch (phase) {
+                        case "auth":
+                            code = "ERR_SMB_AUTH";
+                            break;
+                        case "tree":
+                            code = "ERR_SMB_TREE";
+                            break;
+                        default:
+                            // TCP 阶段才可能是"连不上"；NEGOTIATE 阶段说明 TCP 已通
+                            code = hasSocketFailure(e) ? "ERR_SMB_TCP" : "ERR_SMB_NEGOTIATE";
+                    }
+                }
+                // TREE_CONNECT 失败时探一次 IPC$：它能连上就说明网络/会话都正常，
+                // 问题只在这个共享名上（非 ASCII 名挂住是已知案例）
+                if ("tree".equals(phase) && established != null) {
+                    probeIpcShare(established, shareName);
+                }
+                // Android 17+ 本地网络保护（HIGH-23）：只有 TCP 阶段失败 + 局域网地址才提示可能被系统拦截
+                if ("ERR_SMB_TCP".equals(code) && isLocalNetworkBlockPossible(server)) {
                     code = "ERR_SMB_LOCALNET";
                 }
                 throw new RuntimeException("SMB connect failed: " + code, e);
@@ -93,6 +134,44 @@ public class SmbFileHelp {
         }
 
         /** 遍历异常链分类 SMB 连接失败原因，返回稳定错误码（UI 层据此映射多语言提示） */
+        /** SMB 建连各阶段超时（秒）：默认 60s 会让"卡在协议层"看起来像"网络卡死" */
+        private static final long SMB_TIMEOUT_SECONDS = 15L;
+
+        /** 异常链里是否有 socket 级失败（连接被拒/超时/解析失败）——用于区分"连不上"与"连上了但协议不通" */
+        private static boolean hasSocketFailure(Throwable t) {
+            var cur = t;
+            while (cur != null) {
+                var name = cur.getClass().getName();
+                if (cur instanceof java.net.ConnectException
+                        || cur instanceof java.net.SocketTimeoutException
+                        || cur instanceof java.net.UnknownHostException
+                        || cur instanceof java.net.NoRouteToHostException
+                        || name.contains("TimeoutException")) {
+                    return true;
+                }
+                cur = cur.getCause();
+            }
+            return false;
+        }
+
+        /**
+         * TREE_CONNECT 失败后探一次 IPC$：这个共享在任何 Windows/Samba 上都存在，
+         * 不需要额外权限。它能连上就证明「网络通、会话有效」，问题出在共享名本身
+         * （非 ASCII 名字在部分服务端会挂住不回包）；它也连不上则是服务端/会话层面的问题。
+         */
+        private static void probeIpcShare(com.hierynomus.smbj.session.Session session, String shareName) {
+            try {
+                var t = System.currentTimeMillis();
+                var ipc = session.connectShare("IPC$");
+                LogHelp.i(TAG, "SMB 诊断: IPC$ 连接成功 " + (System.currentTimeMillis() - t)
+                        + "ms → 网络与会话正常，问题在共享名 '" + shareName + "'（若含非 ASCII 字符，"
+                        + "请先用纯英文共享名验证）");
+                if (ipc != null) ipc.close();
+            } catch (Exception e) {
+                LogHelp.w(TAG, "SMB 诊断: IPC$ 也连不上 → 服务端不接受会话，而非共享名问题: " + e.getMessage());
+            }
+        }
+
         private static String smbErrorCode(Throwable t) {
             var cur = t;
             while (cur != null) {

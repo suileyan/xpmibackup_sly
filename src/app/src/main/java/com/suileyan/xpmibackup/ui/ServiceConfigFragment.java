@@ -418,6 +418,14 @@ public class ServiceConfigFragment extends Fragment {
                 return getString(R.string.smb_err_connect);
             case "ERR_SMB_LOCALNET":
                 return getString(R.string.smb_err_localnet);
+            case "ERR_SMB_TCP":
+                return getString(R.string.smb_err_tcp);
+            case "ERR_SMB_NEGOTIATE":
+                return getString(R.string.smb_err_negotiate);
+            case "ERR_SMB_AUTH":
+                return getString(R.string.smb_err_auth);
+            case "ERR_SMB_TREE":
+                return getString(R.string.smb_err_tree);
             default:
                 return "";
         }
