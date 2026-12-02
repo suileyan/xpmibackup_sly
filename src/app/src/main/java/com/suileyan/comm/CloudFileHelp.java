@@ -514,11 +514,43 @@ public class CloudFileHelp {
                                     if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                                         return;
                                     }
-                                    var uploadResult = uploadSingle(task.partFile().getAbsolutePath(), remoteDir);
-                                    if (uploadResult != null && uploadResult.startsWith("ERROR:")) {
-                                        throw new IllegalStateException(uploadResult);
+                                    // 分片内也要按字节上报：原来只在「一片传完」时累加，一片 512MB 传 5 分钟，
+                                    // 期间进度与速率角标全程不动（显示 "--"），几片同时完成又会瞬间冲到几百 MB/s。
+                                    // 这里把片内进度折算成整文件进度，速率角标才有连续的输入。
+                                    // 单调水位：只累加"超过历史最大值"的部分。
+                                    // 协议内部重试时会把 current 从 0 重新报，用差值累加会重复计数。
+                                    var partWatermark = new java.util.concurrent.atomic.AtomicLong(0L);
+                                    var partCb = (cb == null) ? null : new com.suileyan.cloud.ProgressCallback() {
+                                        @Override
+                                        public void onStart(String id) {
+                                            // 片级开始不外抛：宿主的 Y0 只认整项任务
+                                        }
+
+                                        @Override
+                                        public void onProgress(String id, long current, long total) {
+                                            var prev = partWatermark.getAndAccumulate(current, Math::max);
+                                            if (current > prev) {
+                                                cb.onProgress(taskId, uploaded.addAndGet(current - prev), fileSize);
+                                            }
+                                        }
+
+                                        @Override
+                                        public void onFinish(String id, int code, String msg) {
+                                            // 片级完成也不外抛：整项的 l0 由 uploadWithProgress 统一发
+                                        }
+                                    };
+                                    var ok = uploadSingleWithProgress(task.partFile().getAbsolutePath(), partCb,
+                                            remoteDir, taskId + ":p" + task.index(), requestAt);
+                                    if (!ok) {
+                                        throw new IllegalStateException("part upload cancelled");
                                     }
-                                    if (cb != null) cb.onProgress(taskId, uploaded.addAndGet(task.size()), fileSize);
+                                    // 兜底：provider 若整片都没回调过进度（或回调粒度粗），按剩余字节补齐，
+                                    // 保证「已传字节」最终等于已完成的片大小之和
+                                    var missing = task.size() - partWatermark.get();
+                                    if (missing > 0L) {
+                                        var shown = uploaded.addAndGet(missing);
+                                        if (cb != null) cb.onProgress(taskId, shown, fileSize);
+                                    }
                                 } finally {
                                     // 分片传完（或放弃）立刻删除：磁盘占用只跟"在途分片数"有关，不跟文件大小有关
                                     deleteTempFile(task.partFile());
