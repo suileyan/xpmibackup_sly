@@ -17,18 +17,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Random;
-import java.util.TimeZone;
 import java.util.concurrent.TimeUnit;
-import java.util.zip.CRC32;
 
 import okhttp3.FormBody;
 import okhttp3.MediaType;
@@ -40,17 +35,21 @@ import okio.BufferedSink;
 /**
  * 123云盘（123pan.com）Provider
  *
- * 实现参考 tmp/123pan（Python/JS 参考仓库）：
- * - 认证：WebView 网页登录捕获 `Authorization: Bearer <token>`（无 OAuth，无 refresh 机制，过期需重登）
- * - 签名：仅对 5 个接口做 URL query 签名，key=CRC32(12字母串) 的十进制值 h，value=`o-a-g`
- *   （a=随机数, o=UTC秒, e=接口路径, n="web", r="3"；g=CRC32("o|a|e|n|r|h")）
- * - 列目录：GET /b/api/file/list/new（code=0 成功；业务 code=403 为 IP 限流，参考实现 sleep 20s）
- * - 上传：upload_request（MD5 秒传）→ 5MB 分块 s3_repare_upload_parts_batch 预签名 PUT → complete → upload_complete
- * - 下载：download_info → DownloadUrl 中提取 params base64 → 解码 GET → data.redirect_url 最终直链
- * - 删除：/b/api/file/trash（进回收站，不签名，fileTrashInfoList 需提交列表原始条目）
+ * 接口基线：2026-12 抓取 yun.123pan.cn 线上生产包（app.be772307*.js / vendors-initial*.js），
+ * 并用真实账号对每个接口逐个复测（只读接口直测，写接口用不存在 id 验路由）：
+ * - 认证：`Authorization: Bearer <authorToken>`（JWT，WebView 登录捕获；无 OAuth/refresh，约 90 天过期需重登）
+ * - 无 URL 签名：旧版 `h=o-a-g` 查询签名已废弃（带上不报错，服务端不再校验），2026-12 起全部接口裸调
+ * - 列目录：GET /b/api/file/list/new（code=0 成功；业务 code=403 为 IP 限流）
+ * - 上传：upload_request（etag=文件 MD5，命中即秒传）→ s3_repare_upload_parts_batch 取预签名 URL
+ *   → 逐片 PUT → upload_complete/v2（旧 v1 前端已不用）→ data 无 file_info 时轮询 upload_complete/result
+ * - 下载：v2/file/download_info（v1 仍可用，前端已切 v2）→ DownloadUrl 的 params base64 → 换 redirect_url
+ * - 删除：/b/api/file/trash，fileTrashInfoList 传 `[{"FileId":N}]`（不是列表原始条目对象）
  *
- * 坑点：登录响应 code=200 而业务成功 code=0（本项目不调 sign_in）；s3_repare body 用 StorageNode（大写），
- * s3_list/complete 用 storageNode（小写）；同名文件业务 code=5060（本项目按用户策略 duplicate=1 覆盖重试）。
+ * 账号级限制（代码无法绕过）：`5086` 无可用上传流量额度、`5113` 无自用下载流量——免费账号即使有 2TB
+ * 空间，也会分别卡在上传请求与下载换链这一步，必须网页端开通会员/购买流量。
+ *
+ * 坑点：业务成功 code=0；分片预申请 body 用 `StorageNode`（大写），complete/poll 同样大写；
+ * 同名文件 code=5060（本项目按 duplicate=1 覆盖重试）。
  */
 public class Pan123Provider implements CloudProvider {
 
@@ -63,27 +62,18 @@ public class Pan123Provider implements CloudProvider {
     private static final String API_BASE = "https://api.123278.com";
     private static final String ROOT_ID = "0";
     private static final String REFERER = "https://www.123pan.com/";
-    /** 客户端固定设备指纹（参考仓库硬编码常量） */
+    /** 客户端固定设备指纹（与线上包一致；实测服务端当前不校验，仅作为 web 端特征） */
     private static final String LOGIN_UUID = "z-uk_yT8HwR4raGX1gqGk";
     private static final String UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36";
     private static final MediaType JSON = MediaType.parse("application/json;charset=UTF-8");
-    private static final MediaType OCTET = MediaType.parse("application/octet-stream");
     private static final int BUFFER_SIZE = 64 * 1024;
-    /** 分块大小：5MB（参考实现 5242880） */
-    private static final int PART_SIZE = 5 * 1024 * 1024;
+    /** 分片大小兜底：upload_request 未下发 SliceSize 时用它（线上默认切片即 5MiB） */
+    private static final int FALLBACK_PART_SIZE = 5 * 1024 * 1024;
     private static final int PAGE_SIZE = 100;
     private static final int MAX_PAGES = 200;
-    /** 秒传阈值以上收尾需等待服务端合并（参考实现 >64MB sleep 3s） */
-    private static final long COMPLETE_WAIT_SIZE = 64L * 1024 * 1024;
-
-    /**
-     * 签名 26 字母表（JS/Python 原样）：d 的 12 位数字逐位映射（0→a,1→d,2→e,3→f,4→g,5→h,6→l,7→m,8→y,9→i）
-     */
-    private static final String[] SIGN_LETTERS = {
-            "a", "d", "e", "f", "g", "h", "l", "m", "y", "i", "j", "n",
-            "o", "p", "k", "q", "r", "s", "t", "u", "b", "c", "v", "w", "s", "z"
-    };
+    /** 合并结果轮询上限：服务端 data.duration 给出建议间隔，整体超时即放弃（大文件合并实测秒级） */
+    private static final long COMPLETE_POLL_TIMEOUT_MS = 90_000L;
 
     private final CloudAccount account;
 
@@ -114,41 +104,6 @@ public class Pan123Provider implements CloudProvider {
     /** 认证头值（EncryptedCredStore 已存 "Bearer <token>" 完整值） */
     private String auth() {
         return EncryptedCredStore.get(account.id, "authorization");
-    }
-
-    // ========== 签名 ==========
-
-    /**
-     * 123 云盘签名：返回 [key, value]，作为 URL query 参数（key=首个 CRC32 值 h，value="o-a-g"）
-     * 算法与 tmp/123pan/sign_py.py、demo.js 逐字节对齐：
-     * - a = 随机 0..9999999
-     * - o = UTC 秒（round，参考 JS Math.round(ms/1000)）
-     * - d = o 对应 Asia/Shanghai 本地时间 yyyyMMddHHmm（12 位数字）
-     * - 字母串 = d 逐位经 SIGN_LETTERS 映射
-     * - h = CRC32(字母串) 十进制；g = CRC32("o|a|e|n|r|h") 十进制
-     * Java java.util.zip.CRC32 为标准 IEEE CRC-32，getValue() 无符号十进制 == JS ((-1^a)>>>0) == Python (~a)&0xFFFFFFFF
-     */
-    private static String[] sign(String endpoint) {
-        var a = new Random().nextInt(10000000);
-        var o = (System.currentTimeMillis() + 500) / 1000L;
-        // 参考 Python 用设备本地时区、JS 用浏览器时区；目标设备均为国内 MIUI（Asia/Shanghai）。
-        // 服务端签名校验必然按 +8 计算，这里固定 Asia/Shanghai 消除设备时区差异风险。
-        var fmt = new SimpleDateFormat("yyyyMMddHHmm", Locale.ROOT);
-        fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
-        var d = fmt.format(new Date(o * 1000L));
-        var sb = new StringBuilder(12);
-        for (var i = 0; i < d.length(); i++) {
-            sb.append(SIGN_LETTERS[d.charAt(i) - '0']);
-        }
-        var h = crc32(sb.toString());
-        var g = crc32(o + "|" + a + "|" + endpoint + "|web|3|" + h);
-        return new String[]{h, o + "-" + a + "-" + g};
-    }
-
-    private static String crc32(String s) {
-        var crc = new CRC32();
-        crc.update(s.getBytes(StandardCharsets.UTF_8));
-        return Long.toString(crc.getValue());
     }
 
     // ========== 目录与列表 ==========
@@ -207,33 +162,23 @@ public class Pan123Provider implements CloudProvider {
                 return;
             }
             var etag = md5Hex(localFile);
+            var parent = parentId == null || parentId.isEmpty() ? ROOT_ID : parentId;
 
-            // 1. upload_request（签名）：第一次 form 编码，duplicate=0（同名时服务端返回 code=5060）
-            var form = new LinkedHashMap<String, String>();
-            form.put("driveId", "0");
-            form.put("etag", etag);
-            form.put("fileName", localFile.getName());
-            form.put("parentFileId", parentId == null || parentId.isEmpty() ? ROOT_ID : parentId);
-            form.put("size", String.valueOf(size));
-            form.put("type", "0");
-            form.put("duplicate", "0");
-            var resp = postSigned("/b/api/file/upload_request", false, null, form);
-            var json = parse(resp, "upload_request");
-            var code = json.optInt("code", -1);
-            if (code == 5060) {
-                // 同名文件：按用户策略 duplicate=1 覆盖重试（JSON 编码，数值型字段用数字，对齐参考）
+            // 1. upload_request（JSON；etag=文件 MD5，命中即秒传，data.Reuse=true）
+            var req = new JSONObject();
+            req.put("driveId", 0);
+            req.put("etag", etag);
+            req.put("fileName", localFile.getName());
+            req.put("parentFileId", longOrString(parent));
+            req.put("size", size);
+            req.put("type", 0);
+            req.put("duplicate", 0);
+            var json = parse(postApi("/b/api/file/upload_request", req, null), "upload_request");
+            if (json.optInt("code", -1) == 5060) {
+                // 同名文件：按用户策略 duplicate=1 覆盖重试（服务端替换旧条目）
                 LogHelp.i(TAG, "123云盘同名文件 code=5060，覆盖重试: " + localFile.getName());
-                var dup = new JSONObject();
-                dup.put("driveId", 0);
-                dup.put("etag", etag);
-                dup.put("fileName", localFile.getName());
-                dup.put("parentFileId", longOrString(parentId));
-                dup.put("size", size);
-                dup.put("type", 0);
-                dup.put("duplicate", 1);
-                resp = postSigned("/b/api/file/upload_request", true, dup, null);
-                json = parse(resp, "upload_request");
-                code = json.optInt("code", -1);
+                req.put("duplicate", 1);
+                json = parse(postApi("/b/api/file/upload_request", req, null), "upload_request");
             }
             requireOk(json, "upload_request");
             var data = json.optJSONObject("data");
@@ -252,47 +197,87 @@ public class Pan123Provider implements CloudProvider {
             var key = data.optString("Key", "");
             var uploadId = data.optString("UploadId", "");
             var upFileId = data.optString("FileId", "");
+            // 服务端字段可能是数字也可能是字符串（SliceSize/UploadFileStatus 两种都出现过），统一按字符串解析
+            var fileStatus = (int) safeLong(data.optString("UploadFileStatus", "0"), 0L);
+            var slice = safeLong(data.optString("SliceSize", "0"), 0L);
             if (bucket.isEmpty() || storageNode.isEmpty() || key.isEmpty() || uploadId.isEmpty() || upFileId.isEmpty()) {
                 throw new CloudException(CloudException.Kind.REMOTE, "123云盘上传参数不完整: " + truncate(json.toString(), 300));
             }
 
-            // 2.（对齐参考）先查询已上传分块，失败不阻塞
-            try {
-                requireOk(parse(postUnsigned("/b/api/file/s3_list_upload_parts",
-                        partBody(bucket, key, uploadId, storageNode, false), null), "s3_list_pre"), "s3_list_pre");
-            } catch (Exception e) {
-                LogHelp.w(TAG, "123云盘 s3_list 预检失败(忽略): " + e.getMessage());
-            }
-
-            // 3. 5MB 分块上传：每块先取预签名 URL 再 PUT（进度按块上报）
-            var offset = 0L;
-            var partNumber = 1;
-            while (offset < size) {
-                var len = (int) Math.min(PART_SIZE, size - offset);
-                var link = preparePart(bucket, key, uploadId, storageNode, partNumber);
-                if (link.isEmpty()) {
-                    throw new CloudException(CloudException.Kind.REMOTE, "123云盘分片链接为空 part=" + partNumber);
-                }
-                putPart(link, localFile, offset, len);
-                offset += len;
-                partNumber++;
-                if (cb != null) cb.onProgress(taskId, offset, size);
-            }
-
-            // 4. 收尾：s3_list（小写 storageNode）→ complete → 大文件等待 → upload_complete
-            var completeBody = partBody(bucket, key, uploadId, storageNode, false);
-            requireOk(parse(postUnsigned("/b/api/file/s3_list_upload_parts", completeBody, null), "s3_list"), "s3_list");
-            requireOk(parse(postUnsigned("/b/api/file/s3_complete_multipart_upload", completeBody, null), "s3_complete"), "s3_complete");
-            if (size > COMPLETE_WAIT_SIZE) {
-                try {
-                    Thread.sleep(3000);
-                } catch (InterruptedException ignored) {
+            // 2. 切片大小以服务端下发为准（SliceSize），缺失时回退 5MiB；一次拿全部分片预签名。
+            //    单分片与线上包一致走 s3_upload_object/auth（isMultipart=false），多分片走 batch；
+            //    auth 路由若没回 presignedUrls（旧账号/灰度差异）则退回 batch，避免小文件直接卡死。
+            var partSize = slice > 0 ? (int) Math.min(slice, 64L * 1024 * 1024) : FALLBACK_PART_SIZE;
+            var partCount = (int) ((size + partSize - 1) / partSize);
+            var single = partCount == 1;
+            var presign = prepareParts(bucket, key, uploadId, storageNode, 1, partCount + 1, single);
+            var urls = presign.optJSONObject("presignedUrls");
+            if (urls == null || (single && urls.optString("1", "").isEmpty())) {
+                if (single) {
+                    LogHelp.w(TAG, "123云盘单分片 auth 未返回 presignedUrls，退回 batch: " + localFile.getName());
+                    single = false;
+                    presign = prepareParts(bucket, key, uploadId, storageNode, 1, partCount + 1, false);
+                    urls = presign.optJSONObject("presignedUrls");
                 }
             }
-            var finishBody = new JSONObject();
-            finishBody.put("fileId", upFileId);
-            requireOk(parse(postUnsigned("/b/api/file/upload_complete", finishBody, null), "upload_complete"), "upload_complete");
-            LogHelp.i(TAG, "123云盘上传完成: " + localFile.getName() + " size=" + size);
+            if (urls == null) {
+                throw new CloudException(CloudException.Kind.REMOTE, "123云盘预签名响应缺 presignedUrls: " + truncate(presign.toString(), 300));
+            }
+            var putHeaders = new LinkedHashMap<String, String>();
+            var hdr = presign.optJSONObject("headers");
+            if (hdr != null) {
+                var it = hdr.keys();
+                while (it.hasNext()) {
+                    var k = it.next();
+                    putHeaders.put(k, hdr.optString(k, ""));
+                }
+            }
+
+            // 3. 逐片 PUT。UploadFileStatus=255 表示服务端已有全部对象（上次中断在合并阶段），跳过重传
+            if (fileStatus == 255) {
+                LogHelp.i(TAG, "123云盘 UploadFileStatus=255（对象已就绪），跳过 PUT: " + localFile.getName());
+                if (cb != null) cb.onProgress(taskId, size, size);
+            } else {
+                var offset = 0L;
+                for (var partNumber = 1; partNumber <= partCount; partNumber++) {
+                    var len = (int) Math.min(partSize, size - offset);
+                    var link = urls.optString(String.valueOf(partNumber), "");
+                    if (link.isEmpty()) {
+                        throw new CloudException(CloudException.Kind.REMOTE, "123云盘分片链接为空 part=" + partNumber);
+                    }
+                    putPart(link, putHeaders, localFile, offset, len);
+                    offset += len;
+                    if (cb != null) cb.onProgress(taskId, offset, size);
+                }
+            }
+
+            // 4. 合并。v2/v3 需要 upload_request 下发的 ticket（实测不带 ticket 直接
+            //    `非法请求(no_ticket)`），而 v1 upload_complete 服务端仍在提供且只认 fileId。
+            //    策略：有 ticket 用 v2（线上包同款，body 对齐），没有就退回 v1，两条路都会轮询 result
+            //    等 file_info——v1 是同步合并，多数情况第一次轮询就拿到。
+            var ticket = data.optString("ticket", "");
+            // 单分片走 auth 路由时服务端按“整对象 PUT”处理（isMultipart=false）；退回 batch 后即使只有
+            // 1 片，实质仍是 multipart 会话，必须按 multipart 收尾，否则服务端会去找不存在的单对象。
+            var usedMultipart = !single || partCount > 1;
+            var body = new JSONObject();
+            body.put("fileId", longOrString(upFileId));
+            body.put("bucket", bucket);
+            body.put("fileSize", size);
+            body.put("key", key);
+            body.put("isMultipart", usedMultipart);
+            body.put("uploadId", uploadId);
+            body.put("StorageNode", storageNode);
+            if (!ticket.isEmpty()) {
+                body.put("ticket", ticket);
+                requireOk(parse(postApi("/b/api/file/upload_complete/v2", body, null), "upload_complete/v2"), "upload_complete/v2");
+            } else {
+                var legacy = new JSONObject();
+                legacy.put("fileId", longOrString(upFileId));
+                requireOk(parse(postApiRaw("/b/api/file/upload_complete", legacy), "upload_complete"), "upload_complete");
+            }
+            awaitComplete(bucket, key, upFileId, size, usedMultipart, uploadId, storageNode, ticket.isEmpty());
+            LogHelp.i(TAG, "123云盘上传完成: " + localFile.getName() + " size=" + size + " parts=" + partCount
+                    + " multipart=" + usedMultipart + " complete=" + (ticket.isEmpty() ? "v1" : "v2"));
             if (cb != null) cb.onFinish(taskId, 0, "success");
         } catch (CloudException e) {
             if (cb != null) cb.onFinish(taskId, -1, e.getMessage());
@@ -304,41 +289,91 @@ public class Pan123Provider implements CloudProvider {
         }
     }
 
-    /** 获取单个分片的预签名上传 URL（s3_repare_upload_parts_batch，StorageNode 大写） */
-    private String preparePart(String bucket, String key, String uploadId, String storageNode, int partNumber) throws CloudException {
+    /**
+     * 申请分片预签名（StorageNode 大写）：
+     * - single=true  → file/s3_upload_object/auth（单分片，线上包 isOnePart 分支）
+     * - single=false → file/s3_repare_upload_parts_batch（多分片）
+     * 返回 data，含 presignedUrls（partNumber → URL，1 起）与 headers（PUT 时必须原样带上）。
+     * partNumberEnd 是开区间：1..N 分片对应 start=1/end=N+1（与线上包一致）。
+     */
+    private JSONObject prepareParts(String bucket, String key, String uploadId, String storageNode,
+                                    int partNumberStart, int partNumberEnd, boolean single) throws CloudException {
         var body = new JSONObject();
         try {
             body.put("bucket", bucket);
             body.put("key", key);
-            body.put("partNumberEnd", partNumber + 1);
-            body.put("partNumberStart", partNumber);
+            body.put("partNumberStart", partNumberStart);
+            body.put("partNumberEnd", partNumberEnd);
             body.put("uploadId", uploadId);
             body.put("StorageNode", storageNode);
         } catch (Exception ignored) {
         }
-        var resp = postUnsigned("/b/api/file/s3_repare_upload_parts_batch", body, null);
-        var json = requireOk(parse(resp, "s3_repare"), "s3_repare");
+        var path = single ? "/b/api/file/s3_upload_object/auth" : "/b/api/file/s3_repare_upload_parts_batch";
+        var json = requireOk(parse(postApiRaw(path, body), "s3_repare"), "s3_repare");
         var data = json.optJSONObject("data");
-        if (data == null) return "";
-        var urls = data.optJSONObject("presignedUrls");
-        return urls != null ? urls.optString(String.valueOf(partNumber), "") : "";
+        if (data == null) {
+            throw new CloudException(CloudException.Kind.REMOTE, "123云盘预签名响应缺 data: " + truncate(json.toString(), 300));
+        }
+        return data;
     }
 
-    /** 预签名 URL PUT 分片：优先带 Content-Type，403 时去掉 Content-Type 重试一次（对齐参考裸 PUT） */
-    private void putPart(String url, File file, long offset, int len) throws Exception {
-        if (!putOnce(url, file, offset, len, true)) {
-            LogHelp.w(TAG, "123云盘分片 PUT 403（带 Content-Type），去 Content-Type 重试");
-            if (!putOnce(url, file, offset, len, false)) {
+    /**
+     * 合并结果轮询：file_info 由 upload_complete/result 异步给出。
+     * tolerant=true（走 v1 同步合并时）遇到业务错就当作已终态返回，避免老接口没有 result 语义时误判失败。
+     */
+    private void awaitComplete(String bucket, String key, String fileId, long size,
+                               boolean multipart, String uploadId, String storageNode,
+                               boolean tolerant) throws CloudException {
+        var deadline = System.currentTimeMillis() + COMPLETE_POLL_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            var q = new LinkedHashMap<String, String>();
+            q.put("bucket", bucket);
+            q.put("key", key);
+            q.put("fileId", fileId);
+            q.put("fileSize", String.valueOf(size));
+            q.put("isMultipart", String.valueOf(multipart));
+            q.put("uploadId", uploadId);
+            q.put("StorageNode", storageNode);
+            var json = parse(getApi("/b/api/file/upload_complete/result", q), "complete_result");
+            if (json.optInt("code", -1) != 0) {
+                if (tolerant) {
+                    LogHelp.i(TAG, "123云盘合并结果查询不可用(v1 链路)，按完成处理: "
+                            + truncate(json.toString(), 160));
+                    return;
+                }
+                requireOk(json, "complete_result");
+            }
+            var d = json.optJSONObject("data");
+            if (d != null && d.optJSONObject("file_info") != null) {
+                return;
+            }
+            var wait = d != null ? d.optInt("duration", 2) : 2;
+            sleep(Math.max(1, Math.min(wait, 5)) * 1000L);
+        }
+        if (tolerant) {
+            LogHelp.w(TAG, "123云盘合并轮询超时(v1 链路)，按完成处理: " + fileId);
+            return;
+        }
+        throw new CloudException(CloudException.Kind.REMOTE,
+                "123云盘合并超时（" + (COMPLETE_POLL_TIMEOUT_MS / 1000) + "s 未返回 file_info）: " + fileId);
+    }
+
+    /** 预签名 URL PUT 分片：按 presignedUrls 下发的 headers 发；403 时去掉附加头裸 PUT 重试一次 */
+    private void putPart(String url, Map<String, String> headers, File file, long offset, int len) throws Exception {
+        if (!putOnce(url, headers, file, offset, len, true)) {
+            LogHelp.w(TAG, "123云盘分片 PUT 403（带预签名 headers），裸 PUT 重试");
+            if (!putOnce(url, headers, file, offset, len, false)) {
                 throw new CloudException(CloudException.Kind.REMOTE, "123云盘分片 PUT 失败: " + truncate(url, 120));
             }
         }
     }
 
-    private boolean putOnce(String url, File file, long offset, int len, boolean withType) throws Exception {
+    private boolean putOnce(String url, Map<String, String> headers, File file, long offset, int len,
+                            boolean withHeaders) throws Exception {
         var body = new RequestBody() {
             @Override
             public MediaType contentType() {
-                return withType ? OCTET : null;
+                return withHeaders ? MediaType.parse(headers.getOrDefault("Content-Type", "application/octet-stream")) : null;
             }
 
             @Override
@@ -366,29 +401,25 @@ public class Pan123Provider implements CloudProvider {
                 }
             }
         };
-        var request = new Request.Builder().url(url).put(body).build();
-        try (var resp = client().newCall(request).execute()) {
+        var builder = new Request.Builder().url(url).put(body);
+        if (withHeaders && headers != null) {
+            for (var e : headers.entrySet()) {
+                if (e.getValue() == null || e.getValue().isEmpty()) continue;
+                if ("Content-Length".equalsIgnoreCase(e.getKey())) continue;
+                // Content-Type 由 RequestBody 携带，避免同一头出现两次
+                if ("Content-Type".equalsIgnoreCase(e.getKey())) continue;
+                builder.header(e.getKey(), e.getValue());
+            }
+        }
+        try (var resp = client().newCall(builder.build()).execute()) {
             if (resp.code() >= 200 && resp.code() < 300) return true;
             LogHelp.w(TAG, "123云盘分片 PUT HTTP " + resp.code()
-                    + (withType ? " (带 Content-Type)" : " (无 Content-Type)") + " len=" + len);
+                    + (withHeaders ? " (带预签名 headers)" : " (裸 PUT)") + " len=" + len);
             return false;
         } catch (Exception e) {
             LogHelp.w(TAG, "123云盘分片 PUT 异常", e);
             return false;
         }
-    }
-
-    /** s3_list/s3_complete 共用 body；s3_repare 用 StorageNode 大写，s3_list/complete 用 storageNode 小写 */
-    private static JSONObject partBody(String bucket, String key, String uploadId, String storageNode, boolean capital) {
-        var body = new JSONObject();
-        try {
-            body.put("bucket", bucket);
-            body.put("key", key);
-            body.put("uploadId", uploadId);
-            body.put(capital ? "StorageNode" : "storageNode", storageNode);
-        } catch (Exception ignored) {
-        }
-        return body;
     }
 
     // ========== 下载 ==========
@@ -406,8 +437,7 @@ public class Pan123Provider implements CloudProvider {
             if (entry == null) {
                 throw new CloudException(CloudException.Kind.REMOTE, "123文件不存在: " + remotePath);
             }
-            // download_info（b/api 新版 + JSON body；a/api 旧接口已废弃返回 code=-1 msg=fail，
-            // form 表单 b/api 不解析——对照 alist Link：SetBody(base.Json{...})）
+            // download_info（2026-12 基线：前端已切 v2/file/download_info；v1 仍可用但不再跟）
             var reqBody = new JSONObject();
             reqBody.put("driveId", 0);
             reqBody.put("etag", entry.etag);
@@ -416,7 +446,7 @@ public class Pan123Provider implements CloudProvider {
             reqBody.put("type", entry.isDir ? 1 : 0);
             reqBody.put("fileName", entry.name);
             reqBody.put("size", entry.size);
-            var resp = postSigned("/b/api/file/download_info", true, reqBody, null);
+            var resp = postApi("/b/api/v2/file/download_info", reqBody, null);
             // 诊断：download_info 业务错误（code=-1 msg=fail）定位——打印参数与完整响应
             // （fileName 可能含中文；响应无 token 类敏感字段，截断 400 防刷屏）
             LogHelp.i(TAG, "123 download_info req fileId=" + entry.fileId
@@ -541,9 +571,14 @@ public class Pan123Provider implements CloudProvider {
             }
             var body = new JSONObject();
             body.put("driveId", 0);
-            body.put("fileTrashInfoList", entry.raw);
+            body.put("event", "homeFileTrash");
+            body.put("operatePlace", 1);
             body.put("operation", true);
-            var resp = postUnsigned("/b/api/file/trash", body, null);
+            // 2026-12 基线：fileTrashInfoList 是 `[{FileId}]`（旧实现塞列表原始条目对象，服务端已不认）
+            var list = new JSONArray();
+            list.put(new JSONObject().put("FileId", safeLong(entry.fileId, 0L)));
+            body.put("fileTrashInfoList", list);
+            var resp = postApiRaw("/b/api/file/trash", body);
             requireOk(parse(resp, "trash"), "trash");
             LogHelp.i(TAG, "123云盘已移入回收站: " + remotePath + " (fileId=" + entry.fileId + ")");
         } catch (CloudException e) {
@@ -623,23 +658,23 @@ public class Pan123Provider implements CloudProvider {
         return null;
     }
 
-    /** 建目录：POST /b/api/file/upload_request（注意 /a/ 前缀，签名），返回新目录 FileId */
+    /** 建目录：POST /b/api/file/upload_request（type=1、size=0），返回新目录 FileId */
     private String createFolder(String parentId, String name) throws CloudException {
         try {
-            // 必须用 form 编码：api.123278.com 的 /b/api/file/upload_request 只解析 form，
-            // JSON body 会让后端挂起直至客户端 60s 读超时（真机实测反复 timeout）
-            var form = new LinkedHashMap<String, String>();
-            form.put("driveId", "0");
-            form.put("etag", "");
-            form.put("fileName", name);
-            form.put("parentFileId", parentId == null || parentId.isEmpty() ? ROOT_ID : parentId);
-            form.put("size", "0");
-            form.put("type", "1");
-            form.put("duplicate", "1");
-            form.put("NotReuse", "true");
-            form.put("event", "newCreateFolder");
-            form.put("operateType", "1");
-            var resp = postSigned("/b/api/file/upload_request", false, null, form);
+            // 2026-12 基线：线上包用 JSON body，实测秒回；旧实现因为 JSON 让后端挂起才改 form，
+            // 那是新主机早期版本的问题，现已随接口一起更新（form 反而不被解析）
+            var body = new JSONObject();
+            body.put("driveId", 0);
+            body.put("etag", "");
+            body.put("fileName", name);
+            body.put("parentFileId", longOrString(parentId == null || parentId.isEmpty() ? ROOT_ID : parentId));
+            body.put("size", 0);
+            body.put("type", 1);
+            body.put("duplicate", 1);
+            body.put("NotReuse", true);
+            body.put("event", "NewCreateFolder");
+            body.put("operateType", 1);
+            var resp = postApiRaw("/b/api/file/upload_request", body);
             var json = requireOk(parse(resp, "createFolder"), "createFolder");
             var data = json.optJSONObject("data");
             var info = data != null ? data.optJSONObject("Info") : null;
@@ -797,6 +832,15 @@ public class Pan123Provider implements CloudProvider {
         if (code == 403) {
             throw new CloudException(CloudException.Kind.REMOTE, "123云盘 IP 限流(code=403): " + msg);
         }
+        // 账号权益类：不是登录过期，重试也不会好，必须给出可操作的提示
+        if (code == 5086) {
+            throw new CloudException(CloudException.Kind.REMOTE,
+                    "123云盘当前账号无可用上传流量额度，请先在网页端开通会员/购买上传流量后重试（原始报文: " + msg + "）");
+        }
+        if (code == 5113) {
+            throw new CloudException(CloudException.Kind.REMOTE,
+                    "123云盘当前账号无自用下载流量，无法恢复备份：请先在网页端购买下载流量（原始报文: " + msg + "）");
+        }
         var lower = msg.toLowerCase(Locale.ROOT);
         if (lower.contains("login") || lower.contains("auth") || lower.contains("token")
                 || msg.contains("登录") || msg.contains("过期") || msg.contains("凭证")) {
@@ -806,10 +850,10 @@ public class Pan123Provider implements CloudProvider {
                 "123云盘业务错误 code=" + code + " context=" + context + " msg=" + msg);
     }
 
-    /** 签名 GET：业务 code==403（列表限流）最多重试 2 次（对齐参考 get_dir 的 403 处理，但用短退避） */
+    /** 列表 GET：业务 code==403（限流）最多重试 2 次（短退避；IP 级限流实测分钟级，重试只为吸收瞬时抖动） */
     private JSONObject callGetList(String path, Map<String, String> params) throws CloudException {
         for (var attempt = 0; ; attempt++) {
-            var resp = getSigned(path, params);
+            var resp = getApi(path, params);
             var json = parse(resp, path);
             if (json.optInt("code", -1) == 403 && attempt < 2) {
                 LogHelp.w(TAG, "123云盘列表限流 code=403，重试 " + (attempt + 1));
@@ -820,11 +864,9 @@ public class Pan123Provider implements CloudProvider {
         }
     }
 
-    /** 签名 GET（query 携带 h=o-a-g） */
-    private HttpResponse getSigned(String path, Map<String, String> params) throws CloudException {
-        var sign = sign(path);
+    /** GET（query 参数直传；2026-12 起无 h=o-a-g 签名） */
+    private HttpResponse getApi(String path, Map<String, String> params) throws CloudException {
         var ub = okhttp3.HttpUrl.parse(API_BASE + path).newBuilder();
-        ub.addQueryParameter(sign[0], sign[1]);
         if (params != null) {
             for (var e : params.entrySet()) ub.addQueryParameter(e.getKey(), e.getValue());
         }
@@ -833,14 +875,11 @@ public class Pan123Provider implements CloudProvider {
         return execute(builder.build());
     }
 
-    /** 签名 POST：jsonBody=true 发 JSON，否则发 form */
-    private HttpResponse postSigned(String path, boolean jsonBody, JSONObject json, Map<String, String> form) throws CloudException {
-        var sign = sign(path);
-        var ub = okhttp3.HttpUrl.parse(API_BASE + path).newBuilder();
-        ub.addQueryParameter(sign[0], sign[1]);
-        var builder = new Request.Builder().url(ub.build());
+    /** POST JSON（业务接口全部走 JSON；form 只有旧的 upload_request 用，已移除） */
+    private HttpResponse postApi(String path, JSONObject json, Map<String, String> form) throws CloudException {
+        var builder = new Request.Builder().url(API_BASE + path);
         for (var e : apiHeaders().entrySet()) builder.header(e.getKey(), e.getValue());
-        if (jsonBody && json != null) {
+        if (json != null) {
             builder.post(RequestBody.create(JSON, asciiJson(json)));
         } else if (form != null) {
             var fb = new FormBody.Builder();
@@ -850,18 +889,9 @@ public class Pan123Provider implements CloudProvider {
         return execute(builder.build());
     }
 
-    /** 不签名 POST（s3_*、trash、upload_complete），JSON body */
-    private HttpResponse postUnsigned(String path, JSONObject body, Map<String, String> extraForm) throws CloudException {
-        var builder = new Request.Builder().url(API_BASE + path);
-        for (var e : apiHeaders().entrySet()) builder.header(e.getKey(), e.getValue());
-        if (body != null) {
-            builder.post(RequestBody.create(JSON, asciiJson(body)));
-        } else if (extraForm != null) {
-            var fb = new FormBody.Builder();
-            for (var e : extraForm.entrySet()) fb.add(e.getKey(), e.getValue());
-            builder.post(fb.build());
-        }
-        return execute(builder.build());
+    /** POST JSON（语义化别名：s3_* / trash / upload_complete 这类不改 query 的接口） */
+    private HttpResponse postApiRaw(String path, JSONObject body) throws CloudException {
+        return postApi(path, body, null);
     }
 
     // ========== 工具 ==========

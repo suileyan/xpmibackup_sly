@@ -17,6 +17,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.MessageDigest;
@@ -46,6 +47,7 @@ import javax.crypto.spec.SecretKeySpec;
 import okhttp3.FormBody;
 import okhttp3.HttpUrl;
 import okhttp3.MediaType;
+import okhttp3.Dns;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.RequestBody;
@@ -1341,11 +1343,31 @@ public class TianyiProvider implements CloudProvider {
         }
     }
 
+    /**
+     * 189 的 web 会话（SESSION_KEY / sson_cookie）在登录时被绑定到登录来源 IP。
+     * 浏览器优先走 IPv6、OkHttp 默认取 DNS 首条（多为 IPv4），地址族一变服务端就判
+     * `InvalidSessionKey: check ip error - curIp=…, cookiesIp=…`。
+     * 这里把 AAAA 排到 DNS 结果最前面：能走 IPv6 就走 IPv6（与登录同源），没有 AAAA 时保持原顺序。
+     */
+    private static final Dns IPV6_FIRST = hostname -> {
+        var all = Dns.SYSTEM.lookup(hostname);
+        var v6 = new ArrayList<InetAddress>();
+        var rest = new ArrayList<InetAddress>();
+        for (var a : all) {
+            if (a instanceof java.net.Inet6Address) v6.add(a);
+            else rest.add(a);
+        }
+        if (v6.isEmpty()) return all;
+        v6.addAll(rest);
+        return v6;
+    };
+
     private static OkHttpClient client() {
         if (sClient != null) return sClient;
         synchronized (TianyiProvider.class) {
             if (sClient != null) return sClient;
             sClient = new OkHttpClient.Builder()
+                    .dns(IPV6_FIRST)
                     .connectTimeout(15, TimeUnit.SECONDS)
                     .readTimeout(60, TimeUnit.SECONDS)
                     .writeTimeout(300, TimeUnit.SECONDS)

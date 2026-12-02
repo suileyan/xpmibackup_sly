@@ -44,10 +44,12 @@ import okhttp3.RequestBody;
 /**
  * 光鸭云盘（guangyapan.com）Provider
  *
- * 实现参考 plugins/mibackup_光鸭.txt：
+ * 接口基线：2026-12 抓取 www.guangyapan.com 线上包（static/js/index.ab0f6dd071.js）并核对：
  * - OAuth2：account.guangyapan.com/v1/auth/token 刷新（client_id=aMe-8VSlkrbQXpUR），401 自动刷新重试
- * - 业务 API：api.guangyapan.com，POST + Bearer + x-client-* 头体系
- * - 上传：get_res_center_token 取阿里云 OSS STS 临时凭证 → 分片直传（init?uploads → PUT part → complete）
+ * - 业务 API：api.guangyapan.com，POST + Bearer + x-client-* 头体系；**命名空间已从
+ *   `nd.bizuserres.s` 收回 `userres`**（网页端只剩 get_files_size 走旧前缀）
+ * - 上传：userres/v2/get_res_center_token 取阿里云 OSS STS 临时凭证（v1 保留兜底）
+ *   → 分片直传（init?uploads → PUT part → complete）
  * - OSS 签名：HMAC-SHA1(canonical)，canonical 含 METHOD/MD5/ContentType/Date/x-oss-headers/resource，Date 必须有值
  */
 public class GuangyaProvider implements CloudProvider {
@@ -164,7 +166,7 @@ public class GuangyaProvider implements CloudProvider {
             res.put("fileSize", size);
             tokenBody.put("res", res);
             tokenBody.put("parentId", parentId == null ? ROOT_ID : parentId);
-            var tokenJson = callApi("/nd.bizuserres.s/v1/get_res_center_token", tokenBody);
+            var tokenJson = requestUploadToken(tokenBody);
             var td = tokenJson.optJSONObject("data");
             if (td == null || td.isNull("taskId")) {
                 throw new CloudException(CloudException.Kind.REMOTE, "光鸭上传凭证解析失败: " + truncate(tokenJson.toString(), 300));
@@ -173,7 +175,7 @@ public class GuangyaProvider implements CloudProvider {
             var credsObj = td.optJSONObject("creds");
             if (credsObj == null) {
                 // 服务端直接处理（重复文件复制/秒传），确认任务即可
-                callApi("/nd.bizuserres.s/v1/file/get_info_by_task_id", new JSONObject().put("taskId", taskId2));
+                callApi("/userres/v1/file/get_info_by_task_id", new JSONObject().put("taskId", taskId2));
                 if (cb != null) cb.onFinish(taskId, 0, "success");
                 return;
             }
@@ -196,7 +198,7 @@ public class GuangyaProvider implements CloudProvider {
             // 3. 确认任务（对齐参考 file_upload：上传后轮询等待服务端把 upload_tmp 临时对象转正为正式文件。
             //    光鸭大文件转正是异步的（msg="文件上传中"），不等待会导致文件留在临时区、目录里找不到 → 恢复时报"备份文件损坏"）
             for (var i = 0; i < 3; i++) {
-                var info = callApi("/nd.bizuserres.s/v1/file/get_info_by_task_id", new JSONObject().put("taskId", taskId2));
+                var info = callApi("/userres/v1/file/get_info_by_task_id", new JSONObject().put("taskId", taskId2));
                 var msg = info.optString("msg", "");
                 // 诊断：打印任务确认响应（区分"文件上传中"与转正成功；part 文件曾出现确认成功但目录缺失）
                 LogHelp.i(TAG, "光鸭 确认任务 name=" + localFile.getName()
@@ -239,7 +241,7 @@ public class GuangyaProvider implements CloudProvider {
             if (fileId.isEmpty()) {
                 throw new CloudException(CloudException.Kind.REMOTE, "光鸭缺少文件 id: " + remotePath);
             }
-            var urlJson = callApi("/nd.bizuserres.s/v1/get_res_download_url", new JSONObject().put("fileId", fileId));
+            var urlJson = callApi("/userres/v1/get_res_download_url", new JSONObject().put("fileId", fileId));
             var data = urlJson.optJSONObject("data");
             // 实测响应字段为 signedURL（签名下载地址），downloadUrl/url 为历史兼容
             var dl = data != null ? data.optString("signedURL", data.optString("downloadUrl", data.optString("url", ""))) : "";
@@ -307,7 +309,7 @@ public class GuangyaProvider implements CloudProvider {
             if (entry == null || entry.fileId.isEmpty()) return;
             var ids = new JSONArray();
             ids.put(entry.fileId);
-            callApi("/nd.bizuserres.s/v1/file/delete_file", new JSONObject().put("fileIds", ids));
+            callApi("/userres/v1/file/delete_file", new JSONObject().put("fileIds", ids));
         } catch (CloudException e) {
             throw e;
         } catch (Exception e) {
@@ -316,6 +318,19 @@ public class GuangyaProvider implements CloudProvider {
     }
 
     // ========== 业务 API 封装 ==========
+
+    /**
+     * 上传凭证：2026-12 线上包已切 `/userres/v2/get_res_center_token`（旧 `nd.bizuserres.s/v1` 仍可路由，
+     * 但已不是网页端调用路径）。v2 返回异常或缺 taskId 时退回 v1——上传器只认阿里云 OSS 凭证，
+     * 若服务端在 v2 里换了存储供应商（响应仍有 provider 字段），退回 v1 才不会让分片直传无从下手。
+     */
+    private JSONObject requestUploadToken(JSONObject body) throws CloudException {
+        var json = callApi("/userres/v2/get_res_center_token", body);
+        var data = json.optJSONObject("data");
+        if (data != null && !data.isNull("taskId")) return json;
+        LogHelp.w(TAG, "光鸭 v2 上传凭证不可用，退回 v1: " + truncate(json.toString(), 200));
+        return callApi("/nd.bizuserres.s/v1/get_res_center_token", body);
+    }
 
     /** POST JSON API；401 时刷新 token 重试一次 */
     private JSONObject callApi(String path, JSONObject data) throws CloudException {
@@ -581,7 +596,7 @@ public class GuangyaProvider implements CloudProvider {
             var body = new JSONObject();
             body.put("dirName", name);
             body.put("parentId", parentId == null ? ROOT_ID : parentId);
-            var json = callApi("/nd.bizuserres.s/v1/file/create_dir", body);
+            var json = callApi("/userres/v1/file/create_dir", body);
             var data = json.opt("data");
             var id = "";
             if (data instanceof String) {

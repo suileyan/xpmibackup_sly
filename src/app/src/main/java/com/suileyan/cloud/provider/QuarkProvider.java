@@ -68,6 +68,16 @@ public class QuarkProvider implements CloudProvider {
     /** 分片大小上限：超过上限拆多个 part（服务端下发的 part_size 兜底值） */
     private static final int DEFAULT_PART_SIZE = 4 * 1024 * 1024;
 
+    /**
+     * OSS 侧「真实 bucket 名」（实测形如 ccp-sz3-sz-1564369074）。
+     * 夸克 /file/upload/pre 下发的 bucket 是 CDN 前缀（形如 ul-sz，只用于拼 Host），
+     * 拿它去拼 canonical resource 会让 OSS 算出不同的 StringToSign → 403 SignatureDoesNotMatch。
+     * 首次 403 时从错误体的 &lt;StringToSign&gt; 首段学习到真实 bucket 并缓存，之后直接用它签名。
+     */
+    private static volatile String ossRealBucket = "";
+    /** 最近一次 OSS PUT 失败响应体（仅用于提取真实 bucket / 诊断） */
+    private String lastOssError = "";
+
     private final CloudAccount account;
 
     public QuarkProvider(CloudAccount account) {
@@ -217,14 +227,32 @@ public class QuarkProvider implements CloudProvider {
                 // uploadId 不编码（对齐 QuarkPan 参考：URL 与 auth_meta 的 resource 保持一致，否则含特殊字符时
                 // OSS 按 URL 提取 CanonicalizedResource 与 auth_meta 不一致 → SignatureDoesNotMatch 403）
                 var putUrl = ossUrl(bucket, uploadHost, objKey) + "?partNumber=" + partNumber + "&uploadId=" + uploadId;
-                var putMeta = putAuthMeta(authInfo, taskId2, mimeOf(localFile.getName()), bucket, objKey, partNumber, uploadId);
-                var authJson = callApi("/file/upload/auth", putMeta, null);
-                var authKey = authJson.optJSONObject("data") != null
-                        ? authJson.optJSONObject("data").optString("auth_key", "") : "";
-                if (authKey.isEmpty()) {
-                    throw new CloudException(CloudException.Kind.REMOTE, "夸克上传授权失败(part " + partNumber + ")");
+                var mime = mimeOf(localFile.getName());
+                var etag = "";
+                // 首次 PUT 若撞 SignatureDoesNotMatch：说明 pre 下发的 bucket 只是 CDN 前缀，
+                // 从 OSS 回包换出真实 bucket 重签一次（之后全局缓存）
+                for (var attempt = 0; attempt < 2 && etag.isEmpty(); attempt++) {
+                    var signBucket = authBucket(bucket);
+                    // 关键：auth_meta 与真实请求必须用**同一个** Date（分开取会在秒边界上错开 → 403）
+                    var ossDate = ossDate();
+                    var putMeta = putAuthMeta(authInfo, taskId2, mime, signBucket, objKey, partNumber, uploadId, ossDate);
+                    var authJson = callApi("/file/upload/auth", putMeta, null);
+                    var authKey = authJson.optJSONObject("data") != null
+                            ? authJson.optJSONObject("data").optString("auth_key", "") : "";
+                    if (authKey.isEmpty()) {
+                        throw new CloudException(CloudException.Kind.REMOTE, "夸克上传授权失败(part " + partNumber + ")");
+                    }
+                    etag = ossPut(putUrl, localFile, offset, len, mime, authKey, ossDate);
+                    if (etag.isEmpty() && attempt == 0) {
+                        var real = bucketFromStringToSign(lastOssError);
+                        if (!real.isEmpty() && !real.equals(signBucket)) {
+                            LogHelp.w(TAG, "夸克 OSS 真实 bucket=" + real + "（pre 下发 " + bucket
+                                    + "），改用真实 bucket 重签 part " + partNumber);
+                            ossRealBucket = real;
+                            continue;
+                        }
+                    }
                 }
-                var etag = ossPut(putUrl, localFile, offset, len, mimeOf(localFile.getName()), authKey);
                 if (etag.isEmpty()) {
                     throw new CloudException(CloudException.Kind.REMOTE, "夸克分片上传失败(part " + partNumber + ")");
                 }
@@ -417,6 +445,22 @@ public class QuarkProvider implements CloudProvider {
 
     // ========== 上传 OSS 细节 ==========
 
+    /** 参与签名的 bucket：优先用从 403 学到真实 bucket，否则用 pre 下发的 CDN 前缀 */
+    private static String authBucket(String bucket) {
+        return ossRealBucket.isEmpty() ? bucket : ossRealBucket;
+    }
+
+    /** 从 OSS 403 响应体的 StringToSign 首段提取真实 bucket（形如 /ccp-sz3-sz-1564369074/objKey?...） */
+    private static String bucketFromStringToSign(String err) {
+        if (err == null || err.isEmpty()) return "";
+        var i = err.indexOf("<StringToSign>");
+        if (i < 0) return "";
+        var j = err.indexOf("</StringToSign>", i);
+        var s = j > i ? err.substring(i + 14, j) : err.substring(i + 14);
+        var m = java.util.regex.Pattern.compile("(?m)^/([^/\\n]+)/").matcher(s);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
     /** OSS 上传地址：https://{bucket}.{upload_host}/{obj_key} */
     private static String ossUrl(String bucket, String uploadHost, String objKey) {
         var host = uploadHost;
@@ -430,8 +474,7 @@ public class QuarkProvider implements CloudProvider {
 
     /** 构造 file/upload/auth 的请求体（PUT 分片授权） */
     private static JSONObject putAuthMeta(String authInfo, String taskId, String mime, String bucket,
-                                          String objKey, int partNumber, String uploadId) throws Exception {
-        var date = ossDate();
+                                          String objKey, int partNumber, String uploadId, String date) throws Exception {
         var authMeta = "PUT\n\n" + mime + "\n" + date + "\n"
                 + "x-oss-date:" + date + "\n"
                 + "x-oss-user-agent:" + OSS_UA + "\n"
@@ -444,8 +487,8 @@ public class QuarkProvider implements CloudProvider {
     }
 
     /** OSS PUT 上传一个分片，返回 ETag（去引号） */
-    private String ossPut(String url, File file, long offset, int len, String mime, String authKey) throws Exception {
-        var date = ossDate();
+    private String ossPut(String url, File file, long offset, int len, String mime, String authKey,
+                          String date) throws Exception {
         var builder = new Request.Builder().url(url)
                 .header("Authorization", authKey)
                 .header("Content-Type", mime)
@@ -486,6 +529,7 @@ public class QuarkProvider implements CloudProvider {
         try (var resp = client().newCall(builder.build()).execute()) {
             if (resp.code() != 200) {
                 var body = resp.body() != null ? resp.body().string() : "";
+                lastOssError = body;
                 // 完整打印 403（含 OSS 返回的 StringToSign/CanonicalizedResource 调试字段——定位签名差异关键）
                 LogHelp.e(TAG, "夸克 OSS PUT 失败 HTTP " + resp.code() + ": " + truncate(body, 1500));
                 return "";
@@ -521,7 +565,7 @@ public class QuarkProvider implements CloudProvider {
                 + "x-oss-callback:" + callbackB64 + "\n"
                 + "x-oss-date:" + date + "\n"
                 + "x-oss-user-agent:" + OSS_UA + "\n"
-                + "/" + bucket + "/" + objKey + "?uploadId=" + uploadId;
+                + "/" + authBucket(bucket) + "/" + objKey + "?uploadId=" + uploadId;
         var authBody = new JSONObject();
         authBody.put("auth_info", authInfo);
         authBody.put("auth_meta", authMeta);

@@ -68,8 +68,12 @@ public class WoProvider implements CloudProvider {
     private static final String CLIENT_SECRET = "XFmi9GS2hzk98jGX";
     private static final String APP_ID = "10000001";
     private static final String BASE_URL = "https://panservice.mail.wo.cn";
-    /** 上传域兜底（GetZoneInfo 失败时；旧域 gxupload.pan.wo.cn:8443 已下线） */
-    private static final String DEFAULT_ZONE_URL = "https://tjupload.pan.wo.cn";
+    /**
+     * 上传域兜底（GetZoneInfo 失败时）。2026-12 线上包（pan.wo.cn /js/app.*.js）里
+     * 上传域默认是 `du.smartont.net:8443`（备用 `we.smartont.net`），旧的 `tjupload.pan.wo.cn`
+     * 与更早的 `gxupload.pan.wo.cn:8443` 都已不在前端配置里。
+     */
+    private static final String DEFAULT_ZONE_URL = "https://du.smartont.net:8443";
     /** AES-128-CBC 固定 IV（crypto.go） */
     private static final String IV = "wNSOYIB1k1DjY5lA";
     /** 官方 SDK DefaultUA（consts.go） */
