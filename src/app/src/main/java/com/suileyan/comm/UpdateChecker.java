@@ -35,11 +35,16 @@ public final class UpdateChecker {
     private static final String RELEASE_PAGE_BASE =
             "https://github.com/suileyan/xpmibackup_sly/releases";
     /**
-     * 更新弹窗「下载 APK」按钮默认指向的分享链接（123 网盘，国内可达，替代 GitHub 直链）。
+     * 更新弹窗「下载 APK」按钮默认指向的分享链接（蓝奏云，国内可达，替代 GitHub 直链）。
      * 可用 config.ini `download_url` 覆盖；空配置时使用本默认值。
+     *
+     * <p>蓝奏云的文件夹分享必须手动填提取码（URL 带 ?pwd= 不会被自动填充），
+     * 所以密码单独暴露给调用方，点击后一并提示。
      */
     private static final String DEFAULT_APK_DOWNLOAD_URL =
-            "https://1829418094.share.123pan.cn/123pan/P13cjv-uw2s3?pwd=nnTV";
+            "https://suileyan.lanzouu.com/b01euol7ti";
+    /** 蓝奏云分享提取码 */
+    private static final String DEFAULT_APK_DOWNLOAD_PASSWORD = "33ht";
     /**
      * API 检查降级镜像（仅用于 check() 内部请求 GitHub API，应用内静默，无浏览器警报问题）。
      * 注意：与「下载镜像」分离——下载走浏览器，公共代理域名（ghproxy 系）会被 Chrome Safe Browsing
@@ -96,6 +101,12 @@ public final class UpdateChecker {
     /**
      * 更新弹窗「下载 APK」按钮实际 URL：优先 config.ini `download_url`，否则内置默认（123 网盘分享链接）。
      */
+    /** 分享链接的提取码（蓝奏云需要手动填；用户自定义 download_url 时不提示） */
+    public static String apkDownloadPassword() {
+        var cfg = ConfigHelp.getString("download_url", "").trim();
+        return cfg.isEmpty() ? DEFAULT_APK_DOWNLOAD_PASSWORD : "";
+    }
+
     public static String apkDownloadUrl() {
         var cfg = ConfigHelp.getString("download_url", "");
         return cfg.isEmpty() ? DEFAULT_APK_DOWNLOAD_URL : cfg;

@@ -97,10 +97,16 @@ public class AboutFragment extends Fragment {
                 .setView(view)
                 .setCancelable(true)
                 .create();
-        // 下载 APK：固定指向 123 网盘分享链接（国内可达）；config.ini download_url 可覆盖
+        // 下载 APK：固定指向蓝奏云分享链接（国内可达）；config.ini download_url 可覆盖
         view.findViewById(R.id.btn_update_download).setOnClickListener(v -> {
             dialog.dismiss();
             openBrowser(UpdateChecker.apkDownloadUrl());
+            // 蓝奏云文件夹分享不会自动填提取码，这里补一句提示（自定义链接时不提示）
+            var pwd = UpdateChecker.apkDownloadPassword();
+            if (!pwd.isEmpty()) {
+                Toast.makeText(activity, getString(R.string.update_download_pwd_toast, pwd),
+                        Toast.LENGTH_LONG).show();
+            }
         });
         view.findViewById(R.id.btn_update_github).setOnClickListener(v -> {
             dialog.dismiss();
