@@ -69,12 +69,18 @@ public class QuarkProvider implements CloudProvider {
     private static final int DEFAULT_PART_SIZE = 4 * 1024 * 1024;
 
     /**
-     * OSS 侧「真实 bucket 名」（实测形如 ccp-sz3-sz-1564369074）。
-     * 夸克 /file/upload/pre 下发的 bucket 是 CDN 前缀（形如 ul-sz，只用于拼 Host），
-     * 拿它去拼 canonical resource 会让 OSS 算出不同的 StringToSign → 403 SignatureDoesNotMatch。
-     * 首次 403 时从错误体的 &lt;StringToSign&gt; 首段学习到真实 bucket 并缓存，之后直接用它签名。
+     * CDN 前缀 → OSS 真实 bucket 名（实测 ul-sz → ccp-sz3-sz-1564369074、ul-zb → ccp-sz3-zjk-1609940055）。
+     *
+     * <p>夸克 /file/upload/pre 下发的 bucket 只是 CDN 前缀（用于拼 Host），拿它拼 canonical resource
+     * 会让 OSS 算出不同的 StringToSign → 403 SignatureDoesNotMatch。首次 403 时从错误体的
+     * &lt;StringToSign&gt; 首段学习真实 bucket。
+     *
+     * <p>**必须按前缀分桶记**：同一账号的文件可能落在不同 region（2026-11-26 的日志里
+     * ul-zb 12729 次、ul-sz 18 次同时出现），用单个全局变量会在两个前缀之间来回学、互相覆盖，
+     * 每次都白吃一个 403。
      */
-    private static volatile String ossRealBucket = "";
+    private static final java.util.Map<String, String> REAL_BUCKET_BY_PREFIX =
+            new java.util.concurrent.ConcurrentHashMap<>();
     /** 最近一次 OSS PUT 失败响应体（仅用于提取真实 bucket / 诊断） */
     private String lastOssError = "";
 
@@ -246,9 +252,9 @@ public class QuarkProvider implements CloudProvider {
                     if (etag.isEmpty() && attempt == 0) {
                         var real = bucketFromStringToSign(lastOssError);
                         if (!real.isEmpty() && !real.equals(signBucket)) {
-                            LogHelp.w(TAG, "夸克 OSS 真实 bucket=" + real + "（pre 下发 " + bucket
-                                    + "），改用真实 bucket 重签 part " + partNumber);
-                            ossRealBucket = real;
+                            LogHelp.w(TAG, "夸克 OSS 真实 bucket=" + real + "（前缀 " + bucket
+                                    + "），已记住该前缀，重签 part " + partNumber);
+                            REAL_BUCKET_BY_PREFIX.put(bucket, real);
                             continue;
                         }
                     }
@@ -449,9 +455,10 @@ public class QuarkProvider implements CloudProvider {
 
     // ========== 上传 OSS 细节 ==========
 
-    /** 参与签名的 bucket：优先用从 403 学到真实 bucket，否则用 pre 下发的 CDN 前缀 */
+    /** 参与签名的 bucket：该前缀已学到真实 bucket 就用真名，否则先用 pre 下发的 CDN 前缀探路 */
     private static String authBucket(String bucket) {
-        return ossRealBucket.isEmpty() ? bucket : ossRealBucket;
+        var real = REAL_BUCKET_BY_PREFIX.get(bucket);
+        return real == null || real.isEmpty() ? bucket : real;
     }
 
     /** 从 OSS 403 响应体的 StringToSign 首段提取真实 bucket（形如 /ccp-sz3-sz-1564369074/objKey?...） */
