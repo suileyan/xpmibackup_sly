@@ -214,6 +214,7 @@ public class GuangyaProvider implements CloudProvider {
                     break;
                 }
             }
+            invalidateListCache(); // 新文件已转正，目录内容变了
             if (cb != null) cb.onFinish(taskId, 0, "success");
         } catch (CloudException e) {
             if (cb != null) cb.onFinish(taskId, -1, e.getMessage());
@@ -310,6 +311,7 @@ public class GuangyaProvider implements CloudProvider {
             var ids = new JSONArray();
             ids.put(entry.fileId);
             callApi("/userres/v1/file/delete_file", new JSONObject().put("fileIds", ids));
+            invalidateListCache();
         } catch (CloudException e) {
             throw e;
         } catch (Exception e) {
@@ -333,7 +335,51 @@ public class GuangyaProvider implements CloudProvider {
     }
 
     /** POST JSON API；401 时刷新 token 重试一次 */
+    /** 业务码「操作过于频繁」：光鸭对连续列表请求限流，恢复流程逐文件列目录时极易触发 */
+    private static final int CODE_TOO_FREQUENT = 127;
+    /** 限流退避（毫秒），共 3 次重试 */
+    private static final long[] FREQUENT_BACKOFF_MS = {300L, 800L, 2000L};
+    /** 目录列表短 TTL 缓存（毫秒）：恢复时 findEntry 会对同一目录反复列表，缓存把请求数压下来 */
+    private static final long LIST_CACHE_TTL_MS = 3000L;
+    private final java.util.Map<String, ListCacheEntry> listCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class ListCacheEntry {
+        final List<Item> items;
+        final long expireAt;
+
+        ListCacheEntry(List<Item> items, long expireAt) {
+            this.items = items;
+            this.expireAt = expireAt;
+        }
+    }
+
+    /** 写操作后必须失效，否则新建的目录/文件在 TTL 内查不到 */
+    private void invalidateListCache() {
+        listCache.clear();
+    }
+
     private JSONObject callApi(String path, JSONObject data) throws CloudException {
+        for (var attempt = 0; ; attempt++) {
+            var json = callApiOnce(path, data);
+            if (json.optInt("code", 0) != CODE_TOO_FREQUENT) {
+                return json;
+            }
+            if (attempt >= FREQUENT_BACKOFF_MS.length) {
+                throw new CloudException(CloudException.Kind.REMOTE,
+                        "光鸭 操作过于频繁（code=127），已重试 " + FREQUENT_BACKOFF_MS.length
+                                + " 次仍被限流：" + path + "，请稍后再试或降低备份并发");
+            }
+            LogHelp.i(TAG, "光鸭 限流(code=127)，退避 " + FREQUENT_BACKOFF_MS[attempt] + "ms 重试: " + path);
+            try {
+                Thread.sleep(FREQUENT_BACKOFF_MS[attempt]);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return json;
+            }
+        }
+    }
+
+    private JSONObject callApiOnce(String path, JSONObject data) throws CloudException {
         var resp = httpPost(API_BASE + path, apiHeaders(), asciiJson(data), null);
         if (resp.code == 401) {
             LogHelp.i(TAG, "光鸭 401，刷新 token 重试: " + path);
@@ -484,8 +530,19 @@ public class GuangyaProvider implements CloudProvider {
     // ========== 路径解析（对齐脚本） ==========
 
     private List<Item> collectEntries(String parentId) throws CloudException {
-        var items = new ArrayList<Item>();
         var pid = parentId == null ? ROOT_ID : parentId;
+        var cached = listCache.get(pid);
+        var now = System.currentTimeMillis();
+        if (cached != null && now < cached.expireAt) {
+            return cached.items;
+        }
+        var items = collectEntriesUncached(pid);
+        listCache.put(pid, new ListCacheEntry(items, now + LIST_CACHE_TTL_MS));
+        return items;
+    }
+
+    private List<Item> collectEntriesUncached(String pid) throws CloudException {
+        var items = new ArrayList<Item>();
         var page = 0;
         for (var guard = 0; guard < 200; guard++) {
             var json = callApi("/userres/v1/file/get_file_list", listBody(pid, page, 50));
@@ -614,6 +671,7 @@ public class GuangyaProvider implements CloudProvider {
             if (id.isEmpty()) {
                 throw new CloudException(CloudException.Kind.REMOTE, "光鸭建目录缺少 id: " + truncate(json.toString(), 200));
             }
+            invalidateListCache();
             return id;
         } catch (CloudException e) {
             throw e;
