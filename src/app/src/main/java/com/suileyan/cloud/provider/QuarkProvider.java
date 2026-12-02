@@ -325,6 +325,10 @@ public class QuarkProvider implements CloudProvider {
                     if (total > 0 && written != total) {
                         throw new CloudException(CloudException.Kind.REMOTE, "夸克下载不完整: " + written + "/" + total);
                     }
+                    // 下载过程原来一行日志都没有：恢复成功/失败在日志里都是空白，
+                    // 排障时无法区分「没恢复」和「恢复了但没记」。与其它 provider 对齐打印一行。
+                    LogHelp.i(TAG, "夸克 download done name=" + name + " local=" + written
+                            + " remote=" + (total > 0 ? total : -1));
                 }
             }
             return "OK: " + remotePath + " -> " + localPath;
