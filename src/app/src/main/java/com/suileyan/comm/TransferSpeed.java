@@ -1,6 +1,5 @@
 package com.suileyan.comm;
 
-import java.util.ArrayDeque;
 import java.util.Locale;
 
 /**
@@ -9,29 +8,36 @@ import java.util.Locale;
  * <p>数据来源：{@code ListenerProgressCallback.onProgress} 收到字节增量时调 {@link #add(long)}，
  * 进度页角标按秒调 {@link #text()}。
  *
- * <p><b>为什么用滑动窗口，而不是「本次读取 - 上次读取」：</b>
- * 进度回调的粒度由各协议自己决定——139 每 200ms 报一次，有些协议只在分片或整文件传完时报一次。
- * 旧实现拿相邻两次读取的差值当瞬时速率，于是出现两种极端：
- * 长时间没有回调时一直显示 "--"；积压的几 GB 在一秒内集中到账时瞬间算出几百 MB/s。
- * 现在保留最近 {@link #WINDOW_MS} 内的采样点，用「窗口内总增量 ÷ 真实时间跨度」计算，
- * 稀疏上报被摊平，密集上报也不会抖动；超过 {@link #IDLE_RESET_MS} 没有任何推进才归零。
+ * <p><b>算法（2026-12-03 第二版，第一版有 bug）：</b>
+ * 各协议的进度上报粒度差别极大——139 每 200ms 一次，夸克是「每传完一个 10MB 分片报一次」，
+ * 实测间隔 0.3~15 秒不等。第一版用「读取时窗口内首尾采样点相减」来算，
+ * 稀疏上报时窗口里常常只有一个采样点，增量恒为 0 → 界面永远显示 "--"，就是用户看到的现象。
+ *
+ * <p>正确做法是<b>在写入侧算</b>：每来一次增量，用「本次增量 ÷ 距上次增量的真实间隔」
+ * 得到这一段的平均速率，再做指数平滑；读取侧只负责在合理时间内保持这个值。
+ * 这样稀疏上报会被自然摊平（10MB/6s = 1.7MB/s，不会算成 10MB/1s 的假峰值），
+ * 真正停传时（超过 2 倍上报间隔、且不少于 3 秒没有增量）才归零。
  */
 public final class TransferSpeed {
 
-    /** 速率统计窗口：取窗口内首尾采样求平均 */
-    private static final long WINDOW_MS = 3000L;
-    /** 空闲判定：超过这么久没有新字节就认为传输停了（界面显示 "--"） */
-    private static final long IDLE_RESET_MS = 2500L;
-    /** 窗口内最多保留的采样点数，防止某个狂刷回调的协议把内存撑爆 */
-    private static final int MAX_SAMPLES = 64;
-    /** 采样跨度下限：太小的跨度会把速率算爆 */
-    private static final long MIN_SPAN_MS = 200L;
+    private static final String TAG = "XpMiBackup";
+
+    /** 保持时长下限：少于这个时间没有新字节也不清零（避免每秒读一次时闪 "--"） */
+    private static final long HOLD_MIN_MS = 3000L;
+    /** 保持时长上限：再长就该认为停了 */
+    private static final long HOLD_MAX_MS = 30000L;
+    /** 间隔太小（同一批回调）不参与计算，避免 dt≈0 把速率算爆 */
+    private static final long MIN_INTERVAL_MS = 100L;
+    /** 空闲超过这个时间视为新的一轮传输，平滑值重置 */
+    private static final long RESTART_MS = 60000L;
 
     private static final Object LOCK = new Object();
-    /** 采样点：{时间戳, 该时刻的累计字节} */
-    private static final ArrayDeque<long[]> SAMPLES = new ArrayDeque<>();
     private static long totalBytes;
     private static long lastAddAt;
+    private static long lastIntervalMs;
+    private static long smoothedBps;
+    /** 诊断节流：每 10 次增量打一行，便于没有界面时核对速率是否算出来 */
+    private static int addCount;
 
     private TransferSpeed() {
     }
@@ -44,41 +50,40 @@ public final class TransferSpeed {
         synchronized (LOCK) {
             var now = android.os.SystemClock.elapsedRealtime();
             totalBytes += bytes;
+            if (lastAddAt > 0L) {
+                var dt = now - lastAddAt;
+                if (dt > RESTART_MS) {
+                    // 中间断了很久（换文件 / 等额度）：重新起算，别把空档折进速率
+                    smoothedBps = 0L;
+                } else if (dt >= MIN_INTERVAL_MS) {
+                    var instant = bytes * 1000L / dt;
+                    smoothedBps = smoothedBps == 0L ? instant : (smoothedBps * 2L + instant) / 3L;
+                    lastIntervalMs = dt;
+                }
+            }
             lastAddAt = now;
-            SAMPLES.addLast(new long[]{now, totalBytes});
-            while (SAMPLES.size() > MAX_SAMPLES) {
-                SAMPLES.removeFirst();
+            if (++addCount % 10 == 0) {
+                LogHelp.d(TAG, "speed sample +" + human(bytes) + " dt=" + lastIntervalMs
+                        + "ms -> " + human(smoothedBps) + "/s");
             }
         }
     }
 
-    /** 速率（字节/秒）；窗口内无推进或已空闲返回 0 */
+    /** 速率（字节/秒）；未开始或已停止返回 0 */
     public static long bytesPerSecond() {
         try {
             synchronized (LOCK) {
-                var now = android.os.SystemClock.elapsedRealtime();
                 if (lastAddAt == 0L) {
                     return 0L;
                 }
-                if (now - lastAddAt > IDLE_RESET_MS) {
-                    // 真的停了（等额度、切分、云端无响应）：清空窗口，
-                    // 否则恢复传输后会把这段空档算进分母，速率被永久拉低
-                    SAMPLES.clear();
+                var now = android.os.SystemClock.elapsedRealtime();
+                // 保持时长 = 2 倍上报间隔（稀疏上报也别闪），夹在 [3s, 30s]
+                var hold = lastIntervalMs <= 0L ? HOLD_MIN_MS
+                        : Math.max(HOLD_MIN_MS, Math.min(HOLD_MAX_MS, lastIntervalMs * 2L));
+                if (now - lastAddAt > hold) {
                     return 0L;
                 }
-                while (SAMPLES.size() > 1 && now - SAMPLES.peekFirst()[0] > WINDOW_MS) {
-                    SAMPLES.removeFirst();
-                }
-                var first = SAMPLES.peekFirst();
-                if (first == null) {
-                    return 0L;
-                }
-                var span = Math.max(MIN_SPAN_MS, now - first[0]);
-                var delta = totalBytes - first[1];
-                if (delta <= 0L) {
-                    return 0L;
-                }
-                return delta * 1000L / span;
+                return smoothedBps;
             }
         } catch (Throwable e) {
             return 0L;
