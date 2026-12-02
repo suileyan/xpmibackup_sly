@@ -154,6 +154,19 @@ public class ConfigHelp {
     }
 
     /**
+     * 读取配置文件里的**原始值**（不合并默认值、不应用账号覆盖）；键不存在返回 null。
+     *
+     * 用途：区分「用户显式设置过该键」与「只是拿到了默认值」——见
+     * {@link #uploadMaxConcurrentParts()} 的新键 / 旧键兼容判定。
+     */
+    public static String rawString(String key) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        return readFileWithCache().get(key);
+    }
+
+    /**
      * 保存配置为 INI 风格文本
      * 先创建父目录再打开文件，避免首次保存时 FileWriter 因目录不存在而失败；
      * 敏感键做黑名单过滤，绝不把密码/token 明文写入外部存储
@@ -340,9 +353,42 @@ public class ConfigHelp {
     /**
      * 上传线程数（切片并发）：单个文件切片后并行上传的分片数。
      * 与 {@link #itemThreads()}（项级）相互独立。默认 8，钳到 [1, 64]。
+     *
+     * @deprecated 新实现请用 {@link #uploadMaxConcurrentParts()}。本方法保留仅为兼容历史调用。
      */
+    @Deprecated
     public static int chunkThreads() {
         return Math.min(64, Math.max(1, getInt("chunk_threads", 8)));
+    }
+
+    /** 旧「上传线程数」的历史默认值：用于区分「用户显式调过」与「拿到默认值」 */
+    private static final int LEGACY_CHUNK_THREADS_DEFAULT = 8;
+
+    /**
+     * 分片上传并发上限（{@code com.suileyan.upload.UploadConfig#maxConcurrentParts()} 的数据源）。
+     *
+     * <p>新键 {@code upload_max_concurrent_parts} **权威**，默认 1（顺序上传，优先数据安全：
+     * 规避阿里云盘等云端 502 与本地 IO 竞争）。
+     *
+     * <p>兼容旧键 {@code chunk_threads}：仅当它被显式调离历史默认值 8 时，才视为「高级覆盖」而继承；
+     * 否则（含老用户 config.ini 里遗留的默认 8）一律回落到 1 —— 保证老用户也被保护到串行。
+     *
+     * <p>钳到 [1, 64]，后续调 2/4 即可安全恢复并发。
+     */
+    public static int uploadMaxConcurrentParts() {
+        var raw = rawString("upload_max_concurrent_parts");
+        if (raw != null) {
+            return clampConcurrentParts(parseIntOr(raw, 1));
+        }
+        var legacy = rawString("chunk_threads");
+        if (legacy != null && parseIntOr(legacy, LEGACY_CHUNK_THREADS_DEFAULT) != LEGACY_CHUNK_THREADS_DEFAULT) {
+            return clampConcurrentParts(parseIntOr(legacy, 1));
+        }
+        return 1;
+    }
+
+    private static int clampConcurrentParts(int value) {
+        return Math.min(64, Math.max(1, value));
     }
 
     /** 宽松解析整数：解析失败返回调用方给的默认值 */
@@ -366,7 +412,9 @@ public class ConfigHelp {
         map.put("backup_max", "5");
         map.put("log_enabled", "true");
         map.put("protocol", "smb");
-        // 上传线程数（切片并发）：单个文件切片后并行上传的分片数
+        // 上传线程数（切片并发）：单个文件切片后并行上传的分片数。
+        // 注意：该键已降级为「只读兼容」——分片并发上限现由 upload_max_concurrent_parts 权威决定
+        // （默认 1，见 uploadMaxConcurrentParts()）。此处仍保留默认值，仅为兼容旧配置与旧版降级。
         map.put("chunk_threads", "8");
         map.put("chunk_size_mb", "64");
         map.put("auto_delete_local", "off");

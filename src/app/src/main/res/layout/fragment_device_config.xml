@@ -108,7 +108,7 @@
             <EditText
                 android:id="@+id/et_chunk_threads"
                 style="@style/XmInput"
-                android:hint="8"
+                android:hint="1"
                 android:imeOptions="actionNext"
                 android:inputType="number"
                 android:layout_marginBottom="@dimen/field_gap" />
@@ -182,10 +182,14 @@
                 android:text="@string/log_path_hint" />
         </LinearLayout>
 
-        <Button
-            android:id="@+id/btn_save"
-            style="@style/XmButtonPrimary"
-            android:text="@string/save_config" />
+        <!-- 即时保存提示：字段失焦即落盘，无保存按钮 -->
+        <TextView
+            style="@style/XmTextCaption"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:paddingBottom="@dimen/space_8"
+            android:text="@string/hint_auto_save" />
 
         <!-- 底部：Powered by + 作者 + 脚本帮助（与 NAS 页一致） -->
         <LinearLayout

@@ -8,6 +8,14 @@ import com.suileyan.cloud.ListenerProgressCallback;
 import com.suileyan.cloud.ProgressCallback;
 import com.suileyan.cloud.ProviderRegistry;
 import com.suileyan.cloud.RemoteEntry;
+import com.suileyan.upload.PartTask;
+import com.suileyan.upload.PartUploadEngine;
+import com.suileyan.upload.UploadConfig;
+import com.suileyan.upload.UploadError;
+import com.suileyan.upload.UploadErrorMapper;
+import com.suileyan.upload.UploadException;
+import com.suileyan.upload.UploadLeaseManager;
+import com.suileyan.upload.UploadPaths;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -108,8 +116,18 @@ public class CloudFileHelp {
             return false;
         }
         var cb = progressListener != null ? new ListenerProgressCallback(progressListener) : null;
+        // 上传租约：上传期间禁止删除本地源文件，消除「上传任务生命周期与本地文件删除生命周期未绑定」的竞态。
+        // key 必须走 UploadPaths.canonical，保证与删除侧 DeleteGuard 的查询 key 一致（/sdcard 与 /storage/emulated/0 归一）。
+        var leaseKey = UploadPaths.canonical(localPath);
+        UploadLeaseManager.shared().acquire(leaseKey, taskId, UploadConfig.defaults().leaseTtlMillis());
+        var committed = false;
+        var uploadError = (UploadError) null;
         try {
             var localFile = new File(localPath);
+            if (!localFile.exists()) {
+                throw new UploadException(UploadError.sourceMissing(taskId, leaseKey,
+                        "file not found: " + localPath));
+            }
             if (shouldChunk(localFile.length())) {
                 var result = uploadChunked(localFile, remoteDir, cb, taskId, requestAt);
                 if (result != null && result.startsWith(CANCELLED_RESULT)) {
@@ -119,8 +137,19 @@ public class CloudFileHelp {
             } else if (!uploadSingleWithProgress(localPath, cb, remoteDir, taskId, requestAt)) {
                 return false;
             }
+            committed = true;
             return true;
+        } catch (UploadException ue) {
+            uploadError = ue.error();
+            if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
+                LogHelp.i(TAG, "upload aborted by cancel: " + ue.error().message());
+                return false;
+            }
+            logError("uploadWithProgress failed [type=" + currentType() + "]", ue);
+            if (cb != null) cb.onFinish(taskId, -1, ue.error().message());
+            return false;
         } catch (Exception e) {
+            uploadError = UploadErrorMapper.classify(e, taskId, leaseKey, -1);
             if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 LogHelp.i(TAG, "upload aborted by cancel: " + safeMsg(e));
                 return false;
@@ -128,6 +157,13 @@ public class CloudFileHelp {
             logError("uploadWithProgress failed [type=" + currentType() + "]", e);
             if (cb != null) cb.onFinish(taskId, -1, safeMsg(e));
             return false;
+        } finally {
+            // 成功 → COMMITTED（此后允许删除本地源文件）；失败/取消 → FAILED（本地源文件一律保留）
+            if (committed) {
+                UploadLeaseManager.shared().commit(leaseKey);
+            } else {
+                UploadLeaseManager.shared().release(leaseKey, uploadError);
+            }
         }
     }
 
@@ -424,17 +460,12 @@ public class CloudFileHelp {
         var buffer = new byte[BUFFER_SIZE];
         var totalWritten = 0L;
 
-        // 分片并行上传：读「上传线程数」（chunk_threads，默认 8）。这是单文件内的片级并发，
-        // 与「备份项并发」（item_threads，项级，见 AIDLHook）相互独立。
-        // 沃盘等云盘对单请求限速（实测沃盘上传域当前 ~70KB/s 总吞吐，5 连接共享；并发提到 8 试每连接限速的剩余空间）
-        var partThreads = com.suileyan.comm.ConfigHelp.chunkThreads();
-        // 背压：在途分片（已切好、尚未传完）最多 partThreads + 2 片。
-        // 原实现把线程池的无界队列当缓冲，而切分只是本地盘读写（数百 MB/s）、上传要过网络（几十 MB/s），
-        // 于是 8.75GB 的项会在几十秒内被整份切成 140 片堆在盘上等上传 —— 手机端峰值占用凭空多出整整一份文件。
-        // 限流后磁盘上的分片稳定在 (partThreads+2)×chunkSize 以内（默认 10×64MiB≈640MB；逐项模式 3×64MiB）。
-        var inFlight = new java.util.concurrent.Semaphore(partThreads + 2);
-        var executor = java.util.concurrent.Executors.newFixedThreadPool(partThreads);
-        var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+        // 片级并发上限由 UploadConfig 决定（默认 1 = 顺序上传，优先数据安全：规避云端 502 与本地 IO 竞争）。
+        // 这是单文件内的片级并发，与「备份项并发」（item_threads，项级，见 AIDLHook）相互独立。
+        // 并发执行代码（线程池 + 背压信号量）保留在 PartUploadEngine 内，后续把并发调到 2/4 即可安全恢复。
+        // 背压仍在：在途分片（已切好、尚未传完）最多 poolSize + 2 片，磁盘分片稳定在 (poolSize+2)×chunkSize 以内。
+        var uploadConfig = UploadConfig.of(ConfigHelp.uploadMaxConcurrentParts());
+        var engine = new PartUploadEngine(uploadConfig, taskId, localFile.getAbsolutePath());
         // 本轮切出的分片文件清单：分片任务被 cancel 时它自己的 finally 不会执行，
         // 必须靠这份清单兜底删除（否则失败后会在盘上留下排队中的整批分片）
         var partFiles = new java.util.ArrayList<File>();
@@ -448,11 +479,6 @@ public class CloudFileHelp {
                     return CANCELLED_RESULT + "part " + i + "/" + totalParts;
                 }
                 // 背压等待期间同样响应取消，否则取消后要等一整批分片传完才能退出
-                if (!acquirePartSlot(inFlight, requestAt)) {
-                    LogHelp.i(TAG, "chunked upload cancelled while waiting part slot " + i + "/" + totalParts
-                            + ": " + localFile.getName());
-                    return CANCELLED_RESULT + "part " + i + "/" + totalParts;
-                }
                 var partFileName = localFile.getName() + ".part" + partName(i);
                 var partFile = new File(tempDir, partFileName);
                 partFiles.add(partFile);
@@ -471,40 +497,43 @@ public class CloudFileHelp {
                         }
                     }
                     final var partSize = partFile.length();
-                    futures.add(executor.submit(() -> {
-                        try {
-                            // 排队期间备份被取消：直接放弃这一片（此时上传只会白跑，云端目录正在被删）
-                            if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
-                                return;
-                            }
-                            var uploadResult = uploadSingle(partFile.getAbsolutePath(), remoteDir);
-                            if (uploadResult != null && uploadResult.startsWith("ERROR:")) {
-                                throw new IllegalStateException(uploadResult);
-                            }
-                            if (cb != null) cb.onProgress(taskId, uploaded.addAndGet(partSize), fileSize);
-                        } catch (Exception ex) {
-                            // submit(Runnable) 不能抛检查异常，包装为 CompletionException，外层 f.get() 解包
-                            throw new java.util.concurrent.CompletionException(ex);
-                        } finally {
-                            // 分片传完（或放弃）立刻删除：磁盘占用只跟"在途分片数"有关，不跟文件大小有关
-                            deleteTempFile(partFile);
-                            inFlight.release();
-                        }
-                    }));
-                    submitted = true;
+                    final var partIndex = (int) i;
+                    // 背压等待 + 提交由引擎负责（等待期间响应取消）；取不到额度返回 false → 已取消
+                    submitted = engine.submit(
+                            new PartTask(partIndex, partFile, partSize),
+                            task -> {
+                                try {
+                                    // 排队期间备份被取消：直接放弃这一片（此时上传只会白跑，云端目录正在被删）
+                                    if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
+                                        return;
+                                    }
+                                    var uploadResult = uploadSingle(task.partFile().getAbsolutePath(), remoteDir);
+                                    if (uploadResult != null && uploadResult.startsWith("ERROR:")) {
+                                        throw new IllegalStateException(uploadResult);
+                                    }
+                                    if (cb != null) cb.onProgress(taskId, uploaded.addAndGet(task.size()), fileSize);
+                                } finally {
+                                    // 分片传完（或放弃）立刻删除：磁盘占用只跟"在途分片数"有关，不跟文件大小有关
+                                    deleteTempFile(task.partFile());
+                                }
+                            },
+                            () -> com.suileyan.comm.BackupCancel.isCancelledFor(requestAt),
+                            task -> { /* 进度已在 uploader 内上报 */ });
+                    if (!submitted) {
+                        LogHelp.i(TAG, "chunked upload cancelled while waiting part slot " + i + "/" + totalParts
+                                + ": " + localFile.getName());
+                        return CANCELLED_RESULT + "part " + i + "/" + totalParts;
+                    }
                 } finally {
-                    // 切分或提交失败：这一片没进线程池，自己删掉并归还背压额度
+                    // 切分或提交失败/取消：这一片没进线程池，自己删掉（背压额度由引擎在未提交时归还）
                     if (!submitted) {
                         deleteTempFile(partFile);
-                        inFlight.release();
                     }
                 }
             }
         } catch (Exception e) {
-            // 切分/提交异常：取消未完成分片并清理已上传的远端分片
-            for (var f : futures) {
-                f.cancel(true);
-            }
+            // 切分/提交异常：先让在途分片任务真正结束，再清理分片文件与已上传的远端分片
+            engine.stopAndAwait();
             deletePartFiles(partFiles);
             // 取消场景下云端目录正在被整体删除，逐片清理只会刷 404，跳过
             if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
@@ -512,30 +541,26 @@ public class CloudFileHelp {
             }
             throw e;
         } finally {
-            executor.shutdown();
+            engine.close();
         }
         try {
-            // 等待全部分片上传完成（任一失败 → 清理已上传远端分片后抛给上层）
-            for (var f : futures) {
-                f.get();
-            }
-        } catch (Exception e) {
+            // 等待全部分片上传完成（任一失败 → 引擎停止其余任务并抛结构化错误）
+            engine.awaitAll();
+        } catch (UploadException e) {
+            // 关键顺序：必须先让在途分片任务真正结束，再删分片文件。
+            // 分片任务正用 FileInputStream 读本地分片文件，若在读取期间被 unlink，Android 的 sdcardfs/FUSE
+            // 会在 read/close 上抛 EIO（实测「139 upload failed | close failed: EIO」）。
+            // 一片失败会把其他「本来能传完」的分片一起读废，把「单片重试」放大成「整项失败 + 宿主重传整个文件」。
+            engine.stopAndAwait();
             deletePartFiles(partFiles);
             if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 cleanupRemoteChunks(remoteDir, localFile.getName(), totalParts);
             }
-            if (e instanceof java.util.concurrent.ExecutionException ee && ee.getCause() != null) {
-                var cause = ee.getCause();
-                while (cause instanceof java.util.concurrent.CompletionException ce && ce.getCause() != null) {
-                    cause = ce.getCause();
-                }
-                if (cause instanceof Exception ex) {
-                    throw ex;
-                }
-                throw new IllegalStateException(cause);
-            }
-            throw new IllegalStateException(e);
+            throw e;
         }
+
+        // 全部分片已上传，进入 manifest 校验/提交阶段（租约状态 UPLOADING → VERIFYING）
+        UploadLeaseManager.shared().markVerifying(localFile.getAbsolutePath());
 
         // 取消后不再补 manifest（云端目录正在被删，补了也是残留）
         if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
@@ -925,25 +950,6 @@ public class CloudFileHelp {
         return removed;
     }
 
-    /**
-     * 取一个「在途分片」额度（背压），取不到就等；等待期间响应备份取消。
-     *
-     * @return true 已取到额度；false 表示备份已取消或线程被中断，调用方应立刻停止切分
-     */
-    private static boolean acquirePartSlot(java.util.concurrent.Semaphore slots, long requestAt) {
-        try {
-            while (!slots.tryAcquire(200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
-                    return false;
-                }
-            }
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return false;
-        }
-    }
-
     /** 拷贝流内容，调用方负责关闭输入输出流 */
     private static void streamCopy(java.io.InputStream in, java.io.OutputStream out) throws Exception {
         var buffer = new byte[BUFFER_SIZE];
@@ -959,6 +965,9 @@ public class CloudFileHelp {
      * 分片任务正常结束时会在自己的 finally 里删片，但被 {@code Future.cancel} 取消、
      * 尚未开始执行的任务不会走 finally —— 依赖它就会像旧实现一样在盘上留下整批分片。
      * 已经删掉的文件这里再删是 no-op。
+     *
+     * 注意：调用前必须确保在途分片任务已结束（{@link PartUploadEngine#stopAndAwait()}），
+     * 否则会与读取线程撞车（Android sdcardfs/FUSE 的 EIO）。
      */
     private static void deletePartFiles(java.util.List<File> partFiles) {
         if (partFiles == null || partFiles.isEmpty()) {

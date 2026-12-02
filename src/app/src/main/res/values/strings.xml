@@ -51,13 +51,14 @@
     <string name="max_backup_count">最大备份数</string>
     <string name="max_backup_count_description">超出数量时自动清理旧备份，设 0 不清理</string>
     <string name="upload_threads">上传线程数</string>
-    <string name="desc_upload_threads">单个文件切片后的并行上传分片数（1-64），越大越占带宽</string>
+    <string name="desc_upload_threads">单个文件切片后的并行上传分片数（1-64，默认 1 即顺序上传）。并发越高越占带宽，也越容易触发云盘限流/502，建议保持 1</string>
     <string name="chunk_size_mb">切片大小（MB，0 不切片）</string>
     <string name="desc_chunk_size">按此大小分片上传，0 表示不分片</string>
     <string name="item_threads">备份项并发</string>
     <string name="desc_item_threads">同时上传的备份项个数（1-16）；设为 1 即逐项备份，一项传完再传下一项</string>
     <string name="write_error_log">写入错误日志</string>
     <string name="log_path_hint">/sdcard/MIUI/backup/logs/年月日.log</string>
+    <string name="hint_auto_save">修改后自动保存，无需点击保存</string>
     <string name="save_config">保存配置</string>
 
     <string name="backup_protocol">备份协议</string>

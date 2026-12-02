@@ -55,6 +55,14 @@ public final class RetryPolicy {
         return false;
     }
 
+    /**
+     * 对外暴露的可重试判定（供 com.suileyan.upload.UploadErrorMapper 复用同一套规则）：
+     * 网络错误与远端 5xx/429 可重试；认证过期 / 本地错误 / 参数错误不可重试。
+     */
+    public static boolean isRetryable(Exception e) {
+        return e != null && retryable(e);
+    }
+
     /** 消息中是否含 429 或 5xx HTTP 状态码（精确词边界匹配） */
     private static boolean hasRetryableHttpCode(String message) {
         if (message == null) return false;

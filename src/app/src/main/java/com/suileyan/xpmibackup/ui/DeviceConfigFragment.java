@@ -1,13 +1,17 @@
 package com.suileyan.xpmibackup.ui;
 
 import android.app.Fragment;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Paint;
+import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Bundle;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.content.Intent;
-import android.net.Uri;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -37,7 +41,7 @@ public class DeviceConfigFragment extends Fragment {
 
     /**
      * 创建备份配置界面视图
-     * 绑定输入框控件，加载已有配置，注册保存按钮点击事件
+     * 绑定输入框控件，加载已有配置，注册即时保存监听（失焦/文本变化即落盘，无保存按钮）
      */
     @Override
     public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
@@ -53,18 +57,15 @@ public class DeviceConfigFragment extends Fragment {
         etChunkSizeMb = view.findViewById(R.id.et_chunk_size_mb);
         etItemThreads = view.findViewById(R.id.et_item_threads);
         swLogEnabled = view.findViewById(R.id.sw_log_enabled);
-        var btnSave = view.findViewById(R.id.btn_save);
 
         // 加载配置
         loadConfig();
         com.suileyan.comm.LogHelp.i(TAG, "STARTUP DeviceConfigFragment onCreateView: " + (System.currentTimeMillis() - t0) + "ms");
 
-        // 点击事件：校验通过才提示保存成功（NEW-M-01）
-        btnSave.setOnClickListener(v -> {
-            if (saveConfig()) {
-                Toast.makeText(getActivity(), R.string.toast_config_saved, Toast.LENGTH_SHORT).show();
-            }
-        });
+        // 即时保存：任一字段失焦即校验并落盘（NEW-M-01 的校验保留，失败只提示不回滚输入）
+        registerAutoSave(view);
+        // 点击输入框以外的区域也失焦 → 同样触发保存（否则焦点赖在输入框里，改完不落盘）
+        setupTapOutsideToSave(view);
 
         // 底部链接：Powered by 两位作者 + 脚本帮助（与 NAS 页一致，各自独立跳转）
         var tvFooterZgcwkj = (TextView) view.findViewById(R.id.tv_footer_zgcwkj);
@@ -86,11 +87,91 @@ public class DeviceConfigFragment extends Fragment {
         var cfg = com.suileyan.comm.ConfigHelp.load();
         etBackupPath.setText(cfg.optString("backup_path", ""));
         etMaxBackups.setText(cfg.optString("backup_max", "5"));
-        etChunkThreads.setText(cfg.optString("chunk_threads", "8"));
+        etChunkThreads.setText(String.valueOf(com.suileyan.comm.ConfigHelp.uploadMaxConcurrentParts()));
         etChunkSizeMb.setText(cfg.optString("chunk_size_mb", "64"));
         // 备份项并发走 ConfigHelp.itemThreads()：兼顾旧键 serial_upload（逐项备份）/ upload_threads
         etItemThreads.setText(String.valueOf(com.suileyan.comm.ConfigHelp.itemThreads()));
         swLogEnabled.setChecked(!cfg.has("log_enabled") || "true".equalsIgnoreCase(cfg.optString("log_enabled", "true")));
+    }
+
+    /**
+     * 注册即时保存：每个字段失焦即校验并落盘，无需保存按钮。
+     *
+     * 用 OnFocusChangeListener 而不是 TextWatcher：边打字边写会把中间态（如分片大小
+     * 从 64 改成 8 的过程中出现的 6、""）写进配置，宿主进程可能正好读到半截值；
+     * 失焦是"用户已确定这个字段"的信号，一次编辑只落盘一次。
+     * 开关（Switch）改的是布尔值，没有中间态，直接监听勾选变化。
+     *
+     * 校验失败（NEW-M-01）只弹提示并保留用户输入，不静默回滚——否则用户看不到
+     * 自己输错了什么，只会觉得"改了没生效"。
+     */
+    private void registerAutoSave(View view) {
+        var fields = new EditText[]{
+                view.findViewById(R.id.et_backup_path),
+                view.findViewById(R.id.et_backup_max),
+                view.findViewById(R.id.et_chunk_threads),
+                view.findViewById(R.id.et_chunk_size_mb),
+                view.findViewById(R.id.et_item_threads),
+        };
+        for (var f : fields) {
+            f.setOnFocusChangeListener((v, hasFocus) -> {
+                if (!hasFocus) {
+                    saveConfig();
+                }
+            });
+        }
+        ((Switch) view.findViewById(R.id.sw_log_enabled)).setOnCheckedChangeListener((b, checked) -> saveConfig());
+    }
+
+    /**
+     * 点击输入框以外的区域：收起软键盘 + 让输入框失焦（失焦即触发保存）。
+     *
+     * 根布局是 ScrollView，触摸事件不会自动让 EditText 失焦——用户改完分片大小，
+     * 直接点页面空白处或往下滚动，焦点仍留在输入框里，配置不会落盘。
+     *
+     * 返回 false 表示不消费事件：滚动、点击底部链接等原有行为完全不受影响。
+     * 命中判定统一换算到 EditText 父容器坐标系（事件坐标与被触摸视图/输入框父容器不同源）。
+     * 用 ACTION_DOWN 而非 ACTION_UP：与"点击空白处"的直觉一致（按下即响应），
+     * 且不会拖到手指抬起、滚动手势中途误触发。
+     */
+    private void setupTapOutsideToSave(View root) {
+        root.setOnTouchListener((v, event) -> {
+            if (event.getAction() != MotionEvent.ACTION_DOWN) {
+                return false;
+            }
+            var focused = v.findFocus();
+            if (!(focused instanceof EditText)) {
+                return false;
+            }
+            // 事件坐标是相对被触摸视图的，getHitRect 也是相对其父容器——换算到同一坐标系再判定。
+            var focusedPos = new int[2];
+            focused.getLocationInWindow(focusedPos);
+            var rootPos = new int[2];
+            v.getLocationInWindow(rootPos);
+            var wx = event.getX() + (rootPos[0] - focusedPos[0]);
+            var wy = event.getY() + (rootPos[1] - focusedPos[1]);
+            var hit = new Rect();
+            focused.getHitRect(hit);
+            // 命中当前输入框自身 → 用户还在编辑它，不动焦点
+            if (hit.contains((int) wx, (int) wy)) {
+                return false;
+            }
+            focused.clearFocus();
+            hideSoftInput(focused);
+            return false;
+        });
+    }
+
+    /** 收起软键盘；activity 已 detached 时直接跳过 */
+    private void hideSoftInput(View view) {
+        try {
+            var imm = (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {
+            // 键盘已收起 / 窗口已销毁：无需处理
+        }
     }
 
     /**
@@ -118,7 +199,10 @@ public class DeviceConfigFragment extends Fragment {
 
             cfg.put("backup_path", path);
             cfg.put("backup_max", String.valueOf(maxBackups));
-            cfg.put("chunk_threads", String.valueOf(chunkThreads));
+            // 分片上传并发上限：写新键（默认 1，串行，优先数据安全）。旧键 chunk_threads 保留只读兼容，
+            // 由 ConfigHelp.uploadMaxConcurrentParts() 统一解析，不再由界面维护，避免新旧两套键并存。
+            cfg.put("upload_max_concurrent_parts", String.valueOf(chunkThreads));
+            cfg.remove("chunk_threads");
             cfg.put("chunk_size_mb", String.valueOf(chunkSizeMb));
             cfg.put("item_threads", String.valueOf(itemThreads));
             cfg.put("log_enabled", swLogEnabled.isChecked() ? "true" : "false");

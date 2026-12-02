@@ -240,6 +240,11 @@ public class Yun139Provider implements CloudProvider {
                 throw new CloudException(CloudException.Kind.REMOTE, "139 create missing fileId");
             }
             var rapid = data.optBoolean("rapidUpload", false);
+            // 同名同内容文件已存在：139 不下发 uploadId / partInfos（即没有上传会话），只回 exist=true。
+            // 语义与秒传等价——服务端已有这份内容，按成功处理即可。
+            // 不处理会抛「missing uploadUrl」：宿主先自行上传了 descript.xml、模块在 end 标记到达时
+            // 又补传一次的场景必然命中（实测 2026-09-29），日志里是假错误，还会掩盖真正的上传失败。
+            var exists = data.optBoolean("exist", false);
             var uploadId = data.optString("uploadId", "");
             var parts = data.optJSONArray("partInfos");
             var uploadUrl = "";
@@ -250,13 +255,14 @@ public class Yun139Provider implements CloudProvider {
                 }
             }
             LogHelp.i(TAG, "139 create ok name=" + localFile.getName() + " size=" + fileSize
-                    + " fileId=" + fileId + " rapidUpload=" + rapid
+                    + " fileId=" + fileId + " rapidUpload=" + rapid + " exist=" + exists
                     + " uploadId=" + (uploadId.isEmpty() ? "-" : "yes")
                     + " uploadUrl=" + (uploadUrl.isEmpty() ? "-" : hostOf(uploadUrl)));
-            // 秒传命中：无需 PUT 与 complete
-            if (rapid) {
-                LogHelp.i(TAG, "139 rapidUpload hit, skip PUT/complete: " + localFile.getName());
-                invalidateItemsCache(); // MED-10：秒传同样产生新条目
+            // 秒传命中 / 已存在：无需 PUT 与 complete
+            if (rapid || exists) {
+                LogHelp.i(TAG, "139 " + (rapid ? "rapidUpload hit" : "file already exists")
+                        + ", skip PUT/complete: " + localFile.getName());
+                invalidateItemsCache(); // MED-10：秒传/已存在同样产生新条目
                 if (cb != null) cb.onProgress(taskId, fileSize, fileSize);
                 if (cb != null) cb.onFinish(taskId, 0, "success");
                 return;
@@ -335,7 +341,7 @@ public class Yun139Provider implements CloudProvider {
             }
             LogHelp.i(TAG, "139 download start name=" + name + " fileId=" + fileId + " host=" + hostOf(downloadUrl) + " -> " + localPath);
             var request = new Request.Builder().url(downloadUrl).build();
-            try (var resp = Yun139Login.getClient().newCall(request).execute()) {
+            try (var resp = transferClient().newCall(request).execute()) {
                 var code = resp.code();
                 if (code < 200 || code >= 300) {
                     LogHelp.e(TAG, "139 download HTTP " + code + " name=" + name);
@@ -462,8 +468,16 @@ public class Yun139Provider implements CloudProvider {
             var json = new JSONObject(respBody);
             if (!json.isNull("success") && !json.optBoolean("success", true)) {
                 LogHelp.e(TAG, "139 API success=false path=" + path + " body=" + truncate(respBody, 300));
-                throw new CloudException(CloudException.Kind.REMOTE,
-                        "139 API failed: " + json.optString("message", "unknown"));
+                var bizCode = json.optString("code", "");
+                var message = json.optString("message", "unknown");
+                // 资源配额不足（业务码 04000012，报文里带 00010012）：云盘空间不够。
+                // 原始报文「资源配额不足(00010012)」对用户没有指导意义，这里补上「该怎么办」。
+                // 注意：该错误不含 429/5xx，RetryPolicy 判定为不可重试，不会白白重试。
+                if ("04000012".equals(bizCode)) {
+                    throw new CloudException(CloudException.Kind.REMOTE,
+                            "139 云盘空间不足，无法继续上传：请清理云盘（删除旧备份目录等）后重试。原始报文: " + message);
+                }
+                throw new CloudException(CloudException.Kind.REMOTE, "139 API failed: " + message);
             }
             LogHelp.d(TAG, "139 resp " + code + " " + path);
             return json;
@@ -516,7 +530,7 @@ public class Yun139Provider implements CloudProvider {
                 .put(body)
                 .build();
         LogHelp.d(TAG, "139 PUT upload size=" + fileSize + " host=" + hostOf(uploadUrl));
-        try (var resp = Yun139Login.getClient().newCall(request).execute()) {
+        try (var resp = transferClient().newCall(request).execute()) {
             var code = resp.code();
             // 必须消费 body 以复用连接
             var respBody = resp.body() != null ? resp.body().string() : "";
@@ -532,8 +546,39 @@ public class Yun139Provider implements CloudProvider {
         }
     }
 
-    // ========== 路径解析（移植 yun139.js） ==========
+    private static volatile OkHttpClient sTransferClient;
 
+    /**
+     * 大数据量传输专用 HTTP 客户端（上传分片 PUT / 下载文件体）。
+     *
+     * **不能复用 `Yun139Login.getClient()`**：那是控制面客户端（connect 10s / read 30s / write 30s），
+     * 而分片 PUT 单次要写 64MB（`chunk_size_mb` 默认值）。上行慢时 TCP 发送缓冲写满，
+     * 单次 socket write 会阻塞远超 30 秒 → 被误判为超时 → 分片失败 → 整个备份项 code=-1
+     * → 宿主从头重传整个文件。
+     *
+     * 实测（2026-09-29）：5.68GB 视频被完整传了两遍——第一次 09:22:58 起，多次
+     * `SocketTimeoutException: timeout`（栈在 `putFile` 的 writeTo），09:40:07 该备份项
+     * 以 code=-1 失败，宿主重传后 09:42:36 才成功。小文件（联系人/短信）不切片所以不受影响，
+     * 表现为「视频明显比其他项慢」。取值对齐 GoogleDriveProvider 的上传客户端。
+     */
+    private static OkHttpClient transferClient() {
+        var c = sTransferClient;
+        if (c != null) return c;
+        synchronized (Yun139Provider.class) {
+            if (sTransferClient == null) {
+                sTransferClient = new OkHttpClient.Builder()
+                        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                        .readTimeout(10, java.util.concurrent.TimeUnit.MINUTES)
+                        .writeTimeout(10, java.util.concurrent.TimeUnit.MINUTES)
+                        .build();
+            }
+            return sTransferClient;
+        }
+    }
+
+    // ========== 路径解析（移植 yun139.js） ==========
+    /** list 分页上限（防御性：139 分页字段异常时避免死循环）。达到上限仍未取完即视为截断并告警 */
+    private static final int MAX_LIST_PAGES = 100;
     /** 目录解析缓存 TTL：备份过程中目录结构基本不变，60s 内复用避免每个分片/文件重复全量 list */
     private static final long DIR_CACHE_TTL_MS = 60_000L;
     private static final int DIR_CACHE_MAX = 512;
@@ -649,7 +694,8 @@ public class Yun139Provider implements CloudProvider {
     private List<Item> doCollectItems(String parentFileId) throws CloudException {
         var items = new ArrayList<Item>();
         var cursor = "";
-        for (var guard = 0; guard < 100; guard++) {
+        var guard = 0;
+        for (; guard < MAX_LIST_PAGES; guard++) {
             var json = callApi("/hcy/file/list", buildListBody(parentFileId, cursor));
             var data = json.optJSONObject("data");
             if (data == null) break;
@@ -673,6 +719,14 @@ public class Yun139Provider implements CloudProvider {
                         + " page=" + guard + " cursor=" + truncate(cursor, 60)
                         + " items=" + items.size() + " stack=" + stackTop(6));
             }
+        }
+        // 翻满上限仍未取完 = 列表被截断。**必须显式告警**：截断后 findEntry 会按"文件不存在"返回，
+        // 表现为恢复列表缺项/为空、备份判重失效，排查时极易被带偏（原实现静默返回半截列表）。
+        if (guard >= MAX_LIST_PAGES && !cursor.isEmpty()
+                && !"null".equalsIgnoreCase(cursor) && !"undefined".equalsIgnoreCase(cursor)) {
+            LogHelp.w(TAG, "139 collectItems 达到分页上限 " + MAX_LIST_PAGES + " 页仍未取完，"
+                    + "列表已截断（共 " + items.size() + " 项）parent=" + truncate(parentFileId, 40)
+                    + "：该目录过大，后续按名查找可能误判为「文件不存在」");
         }
         return items;
     }

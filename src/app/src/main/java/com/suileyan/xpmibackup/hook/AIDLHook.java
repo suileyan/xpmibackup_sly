@@ -1182,7 +1182,11 @@ public class AIDLHook {
             var uploaded = CloudFileHelp.uploadWithProgress(
                     localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt);
             if (!uploaded) {
-                LogHelp.i(TAG, "upload not completed, keep local source: " + remotePath);
+                // 上传失败/取消：打印结构化错误（taskId/filePath/partIndex/cause/retryable），本地源文件一律保留
+                var uploadErr = com.suileyan.upload.UploadLeaseManager.shared()
+                        .lastErrorFor(com.suileyan.upload.UploadPaths.canonical(localFile));
+                LogHelp.i(TAG, "upload not completed, keep local source: " + remotePath
+                        + (uploadErr != null ? " [" + uploadErr.message() + "]" : ""));
                 return;
             }
             if (isBackupEndFile(fileName)) {
@@ -1190,9 +1194,19 @@ public class AIDLHook {
                 CloudFileHelp.cleanupOldBackups();
                 BackupHook.clearActiveBackupDirs();
             } else {
+                if ("descript.xml".equals(fileName)) {
+                    // 宿主自己已经传过 descript.xml（正常备份流程都会传）→ 记下来，
+                    // end 标记到达时不必再补传（补传会命中 139 的 exist=true 而报假错误）
+                    DESCRIPTOR_UPLOADED_DIRS.add(remoteDir);
+                }
                 // 上传成功 → 按开关自动删除本地源文件（0 字节 end 标记与 descript 独立处理）
                 deleteLocalSourceAfterUpload(sourceFile);
             }
+            // 诊断：记录本地备份目录此刻还剩什么。
+            // 用于定位「宿主传完所有项却迟迟不发 end 标记」的停滞问题（表现为进度卡 99%）——
+            // 停滞时日志里最后一条本行，就是宿主收尾阶段能看到的本地文件清单：
+            // 若此时没有 descript.xml，说明宿主还没生成它；若整个目录都不存在，说明是被清理掉了。
+            logLocalBackupDirState(localFile.getParentFile());
         } finally {
             if (copiedTempFile != null) {
                 deleteTempFile(copiedTempFile);
@@ -1209,10 +1223,51 @@ public class AIDLHook {
     }
 
     /**
+     * 诊断：记录本地备份目录当前内容。
+     * 每个备份项上传完成后调用一次，用于定位「宿主传完所有项却不发 end 标记」的停滞
+     * （用户表现为进度卡 99%、云端没有 descript.xml）——停滞时最后一条本日志即为现场快照。
+     */
+    private static void logLocalBackupDirState(File dir) {
+        if (dir == null) {
+            return;
+        }
+        if (!dir.exists()) {
+            LogHelp.w(TAG, "本地备份目录已不存在: " + dir.getAbsolutePath());
+            return;
+        }
+        var names = dir.list();
+        if (names == null) {
+            LogHelp.w(TAG, "本地备份目录无法列出: " + dir.getAbsolutePath());
+            return;
+        }
+        var sb = new StringBuilder();
+        for (var name : names) {
+            if (sb.length() > 0) {
+                sb.append(", ");
+            }
+            sb.append(name);
+        }
+        LogHelp.d(TAG, "本地备份目录剩余 " + names.length + " 项 [" + dir.getName() + "]: " + sb);
+    }
+
+    /**
+     * 宿主已自行上传过 descript.xml 的远端目录（本会话内）。
+     * end 标记到达时据此跳过补传——正常备份流程宿主会自己传 descript.xml，
+     * 模块再补一次是重复上传（139 会回 exist=true 且不下发上传会话，旧实现据此抛假错误）。
+     * 取用即移除，避免长期驻留。
+     */
+    private static final java.util.Set<String> DESCRIPTOR_UPLOADED_DIRS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    /**
      * 自动备份完成时补传本地备份描述文件
      */
     private static void uploadLocalDescriptorIfPresent(File backupDir, String remoteDir) {
         if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
+            return;
+        }
+        if (DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir)) {
+            LogHelp.i(TAG, "宿主已上传 descript.xml，跳过补传: " + remoteDir);
             return;
         }
         var descriptFile = new File(backupDir, "descript.xml");
@@ -1325,17 +1380,31 @@ public class AIDLHook {
      * 仅删除宿主 w1 传进来的原始备份文件（resolveUploadFile 命中的 /sdcard/MIUI/backup/AllBackupTemp/… 下文件），
      * 并顺手清空 AllBackupTemp 对应目录；copiedTempFile 副本仍由 finally 块统一删除，此处不重复。
      * 0 字节 "end" 标记与 descript.xml 走独立路径，不经此处。
+     *
+     * <p>删除前先过 {@link com.suileyan.upload.DeleteGuard}：若该文件仍有在途上传租约（或上传失败未提交），
+     * 一律不删、返回 DELETE_BLOCKED_BY_UPLOAD / DELETE_DEFERRED，消除「上传中源文件被提前删除」竞态。
      */
-    private void deleteLocalSourceAfterUpload(File sourceFile) {
+    private com.suileyan.upload.DeleteDecision deleteLocalSourceAfterUpload(File sourceFile) {
         if (!"on".equals(com.suileyan.comm.ConfigHelp.getString("auto_delete_local", "off"))) {
-            return;
+            return com.suileyan.upload.DeleteDecision.ALLOW;
         }
         if (sourceFile == null || !sourceFile.exists()) {
-            return;
+            return com.suileyan.upload.DeleteDecision.ALLOW;
+        }
+        var decision = com.suileyan.upload.DeleteGuard.shared().check(sourceFile);
+        if (decision != com.suileyan.upload.DeleteDecision.ALLOW) {
+            var blocked = com.suileyan.upload.UploadError.deleteBlockedByUpload(
+                    com.suileyan.upload.UploadPaths.canonical(sourceFile), "");
+            LogHelp.w(TAG, "auto_delete_local 跳过（上传未提交）: " + decision + " " + blocked.message());
+            return decision;
         }
         com.suileyan.comm.LocalBackupFileHelp.deleteFile(sourceFile);
         com.suileyan.comm.LocalBackupFileHelp.deleteEmptyDirsUntilTempRoot(sourceFile.getParentFile());
+        // 删除成功：回收该路径的租约条目，避免内存无界增长
+        com.suileyan.upload.UploadLeaseManager.shared().clear(
+                com.suileyan.upload.UploadPaths.canonical(sourceFile));
         LogHelp.i(TAG, "auto_delete_local: 已删本地源文件 " + sourceFile.getAbsolutePath());
+        return com.suileyan.upload.DeleteDecision.ALLOW;
     }
 
     /**
