@@ -185,12 +185,13 @@
     <string name="upload_threads">Upload threads</string>
     <string name="desc_upload_threads">Parallel chunk uploads per file (1-8, default 1 = sequential). Higher values use more bandwidth and are more likely to trigger cloud throttling/502; the engine also caps in-flight chunks by chunk size (max ~1GB in total)</string>
     <string name="chunk_size_mb">Chunk size (MB, 0 disables chunking)</string>
-    <string name="desc_chunk_size">Split uploads into chunks of this size; 0 disables chunking</string>
+    <string name="desc_chunk_size">Split uploads into chunks of this size; 0 disables chunking. Each cloud has its own cap (139: 64MB) and larger values fall back to it</string>
     <string name="item_threads">Concurrent backup items</string>
     <string name="desc_item_threads">How many backup items upload at once (1-16); set 1 to finish one item before starting the next</string>
     <string name="write_error_log">Write error logs</string>
     <string name="log_path_hint">/sdcard/MIUI/backup/logs/yyyyMMdd.log</string>
     <string name="hint_auto_save">Changes are saved automatically</string>
+    <string name="toast_chunk_size_will_clamp">Saved. Note: 139 caps a chunk at %1$dMB, so it will fall back for that drive</string>
     <string name="save_config">Save configuration</string>
 
     <string name="backup_protocol">Backup protocol</string>

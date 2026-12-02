@@ -39,8 +39,13 @@ import okhttp3.RequestBody;
  * 关键修正（相对脚本）：mcloud-sign 头必须是 "ts,rand,sign" 三段（alist 两套请求体系均如此），
  * 脚本只放 sign 是错误写法；API 用网页真实请求捕获到的 personal 节点（host），回退 yun.139.com。
  *
- * 约定：只处理整文件上传/下载；大文件切片由 CloudFileHelp 层完成（默认 64MB/片），
- * 139 单分片上限 100MB，切片文件单分片 PUT 即可，无需 getUploadUrl 多分片流程。
+ * 约定：只处理整文件上传/下载；大文件切片由 CloudFileHelp 层完成，切片文件走单次 PUT。
+ *
+ * <p>切片上限由 {@link #maxChunkSizeBytes()} 声明为 64MB。历史注释称「单分片上限 100MB」，
+ * 但实测 475MB 单文件 PUT 也能成功——真正的约束不是体积，而是「单片能否在服务端回收连接前传完」：
+ * 512MB/1024MB 分片在 8 路并发下单连接被摊到 ~30KB/s，22 分钟后连接被一次性重置，整轮报废
+ * （GitHub issue：12.94GiB 微信备份三轮零完成）。64MB 分片在同等链路下几十秒内可完成，
+ * 单片失败也只损失 64MB。
  */
 public class Yun139Provider implements CloudProvider {
 
@@ -135,6 +140,12 @@ public class Yun139Provider implements CloudProvider {
     @Override
     public String type() {
         return TYPE;
+    }
+
+    /** 单分片上限 64MB：见类头注释（大分片在该通道上会被服务端中途断开） */
+    @Override
+    public long maxChunkSizeBytes() {
+        return 64L * 1024 * 1024;
     }
 
     @Override
@@ -490,8 +501,46 @@ public class Yun139Provider implements CloudProvider {
     }
 
     /** PUT 上传切片文件并回调进度 */
+    /**
+     * 单次 PUT 上传一个分片，失败自动重试一次。
+     *
+     * <p>为什么必须重试：整块上传是「一次 execute() 走完全部字节」，任何一次 TCP 抖动都会让这一片
+     * 白传（实测 12.94GiB 在 8 路并发下 22 分钟零完成，最后 12 条连接被服务端同秒重置）。
+     * 重传同一 uploadUrl 是幂等的（服务端按 uploadId/fileId 收片），代价只是一片的时间。
+     *
+     * <p>重试时不再回传进度（cb 传 null）：否则宿主进度会从 0 重来，用户看到的是进度倒退。
+     */
     private void putFile(String uploadUrl, File localFile, ProgressCallback cb, String taskId) throws Exception {
         var fileSize = localFile.length();
+        Exception last = null;
+        for (var attempt = 0; attempt < 2; attempt++) {
+            try {
+                putFileOnce(uploadUrl, localFile, attempt == 0 ? cb : null, taskId, fileSize);
+                return;
+            } catch (CloudException ce) {
+                throw ce; // 鉴权/HTTP 4xx 类错误重试无意义
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw ie;
+            } catch (Exception e) {
+                last = e;
+                LogHelp.w(TAG, "139 PUT 失败(第 " + (attempt + 1) + "/2 次) size=" + fileSize
+                        + " host=" + hostOf(uploadUrl) + " | " + e);
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(1500L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw ie;
+                    }
+                }
+            }
+        }
+        if (last != null) throw last;
+    }
+
+    private void putFileOnce(String uploadUrl, File localFile, ProgressCallback cb, String taskId,
+                             long fileSize) throws Exception {
         var body = new RequestBody() {
             @Override
             public MediaType contentType() {
@@ -530,7 +579,14 @@ public class Yun139Provider implements CloudProvider {
                 .put(body)
                 .build();
         LogHelp.d(TAG, "139 PUT upload size=" + fileSize + " host=" + hostOf(uploadUrl));
-        try (var resp = transferClient().newCall(request).execute()) {
+        // callTimeout：整块上传的总时限。按 200KB/s 的最差链路估算，再留 2 分钟余量，
+        // 下限 3 分钟、上限 30 分钟——避免连接被中间设备挂死后无限等待（原来只有 write/read 10 分钟，
+        // 数据还在缓慢流动时永远不会触发，用户看到的就是进度条停住不动）。
+        var timeoutSec = Math.max(180L, Math.min(1800L, fileSize / (200L * 1024L) + 120L));
+        var caller = transferClient().newBuilder()
+                .callTimeout(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+                .build();
+        try (var resp = caller.newCall(request).execute()) {
             var code = resp.code();
             // 必须消费 body 以复用连接
             var respBody = resp.body() != null ? resp.body().string() : "";

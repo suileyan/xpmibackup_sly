@@ -34,6 +34,12 @@ public class CloudFileHelp {
     private static final int DEFAULT_CHUNK_SIZE_MB = 64;
     private static final int MIN_CHUNK_SIZE_MB = 1;
     private static final int MAX_CHUNK_SIZE_MB = 1024;
+    /**
+     * 全局切片下限：低于这个值不切（0 仍表示用户主动关闭切片）。
+     * 上限由 {@link CloudProvider#maxChunkSizeBytes()} 决定——每个通道的耐受度不同，
+     * 用户配置超过通道上限时自动回落，并在日志里写明回落原因。
+     */
+    private static final long MIN_SANE_CHUNK_BYTES = 16L * 1024 * 1024;
     private static final String MANIFEST_SUFFIX = ".mibak.json";
     /** 远端 manifest 可信上限：分片数不超过 100000，单文件不超过 1TB（HIGH-09） */
     private static final long MAX_CHUNK_PARTS = 100000L;
@@ -448,7 +454,7 @@ public class CloudFileHelp {
         }
         sweepOrphanPartsOnce();
         var fileSize = localFile.length();
-        var chunkSize = chunkSizeBytes();
+        var chunkSize = chunkSizeBytes(currentProvider());
         var totalParts = Math.max(1L, (fileSize + chunkSize - 1L) / chunkSize);
         var remotePath = remotePath(remoteDir, localFile.getName());
         // 分片落盘到模块自己的目录，不写宿主 AllBackupTemp 数据目录：
@@ -850,20 +856,31 @@ public class CloudFileHelp {
 
     /** 判断文件是否需要切片；0表示关闭切片 */
     private static boolean shouldChunk(long fileSize) {
-        var chunkSize = chunkSizeBytes();
+        var chunkSize = chunkSizeBytes(currentProvider());
         return chunkSize > 0 && fileSize > chunkSize;
     }
 
     /** 读取并限制切片大小；0表示不切片，负数按默认值处理 */
-    private static long chunkSizeBytes() {
+    private static long chunkSizeBytes(CloudProvider provider) {
         var mb = ConfigHelp.getInt("chunk_size_mb", DEFAULT_CHUNK_SIZE_MB);
-        if (mb == 0) return 0L;
+        if (mb == 0) return 0L;   // 用户主动关闭切片
         if (mb < MIN_CHUNK_SIZE_MB) {
             mb = DEFAULT_CHUNK_SIZE_MB;
         } else if (mb > MAX_CHUNK_SIZE_MB) {
             mb = MAX_CHUNK_SIZE_MB;
         }
-        return mb * 1024L * 1024L;
+        var bytes = mb * 1024L * 1024L;
+        if (bytes < MIN_SANE_CHUNK_BYTES) {
+            bytes = MIN_SANE_CHUNK_BYTES;
+        }
+        // 通道自身上限（目前只有 139 有实测值 64MB）：超了自动回落，并写明是哪个通道、回落到多少
+        var cap = provider != null ? provider.maxChunkSizeBytes() : 0L;
+        if (cap > 0 && bytes > cap) {
+            LogHelp.i(TAG, "切片大小超过通道上限，自动回落: " + mb + "MB -> "
+                    + (cap / (1024L * 1024L)) + "MB (type=" + provider.type() + ")");
+            bytes = cap;
+        }
+        return bytes;
     }
 
     /** 合成远端文件路径 */

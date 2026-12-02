@@ -36,6 +36,8 @@ public class DeviceConfigFragment extends Fragment {
     private static final int MAX_CHUNK_THREADS = 8;
     private static final int MAX_ITEM_THREADS = 16;
     private static final int MAX_CHUNK_SIZE_MB = 1024;
+    /** 通道上限里最小的那个（139 = 64MB）：仅用于保存时给用户一句提示，真正回落发生在上传时 */
+    private static final int MIN_PROVIDER_CHUNK_CAP_MB = 64;
 
     private EditText etBackupPath, etMaxBackups, etChunkThreads, etChunkSizeMb, etItemThreads;
     private Switch swLogEnabled;
@@ -218,6 +220,12 @@ public class DeviceConfigFragment extends Fragment {
                 cfg.put("device_id", "miback");
             }
             com.suileyan.comm.ConfigHelp.save(cfg);
+            // 用户配了超过已知上限的值：告诉他会在上传时回落，而不是让他以为"配了没用"
+            if (chunkSizeMb > MIN_PROVIDER_CHUNK_CAP_MB) {
+                Toast.makeText(getActivity(),
+                        getString(R.string.toast_chunk_size_will_clamp, MIN_PROVIDER_CHUNK_CAP_MB),
+                        Toast.LENGTH_LONG).show();
+            }
             return true;
         } catch (Exception e) {
             LogHelp.e(TAG, "save backup config failed: " + e.getMessage(), e);

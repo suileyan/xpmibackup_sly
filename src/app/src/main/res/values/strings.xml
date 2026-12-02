@@ -53,12 +53,13 @@
     <string name="upload_threads">上传线程数</string>
     <string name="desc_upload_threads">单个文件切片后的并行上传分片数（1-8，默认 1 即顺序上传）。并发越高越占带宽，也越容易触发云盘限流/502；引擎会再按切片大小折算，保证在途分片总量不超过 1GB</string>
     <string name="chunk_size_mb">切片大小（MB，0 不切片）</string>
-    <string name="desc_chunk_size">按此大小分片上传，0 表示不分片</string>
+    <string name="desc_chunk_size">按此大小分片上传，0 表示不分片。各云盘上限不同（139 为 64MB），超过时会自动回落到该盘上限</string>
     <string name="item_threads">备份项并发</string>
     <string name="desc_item_threads">同时上传的备份项个数（1-16）；设为 1 即逐项备份，一项传完再传下一项</string>
     <string name="write_error_log">写入错误日志</string>
     <string name="log_path_hint">/sdcard/MIUI/backup/logs/年月日.log</string>
     <string name="hint_auto_save">修改后自动保存，无需点击保存</string>
+    <string name="toast_chunk_size_will_clamp">已保存。注意：139 云盘单分片上限 %1$dMB，备份到该盘时会自动回落</string>
     <string name="save_config">保存配置</string>
 
     <string name="backup_protocol">备份协议</string>

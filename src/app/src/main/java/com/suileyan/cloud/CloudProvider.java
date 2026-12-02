@@ -8,6 +8,18 @@ import java.util.List;
  */
 public interface CloudProvider {
 
+    /**
+     * 该通道允许的**单分片上限**（字节）；0 = 不限制（跟全局配置走）。
+     *
+     * <p>目的：分片大小由用户在「备份配置」里填（最大 1024MB），但不同通道的可承受值差别很大——
+     * 139 云盘实测 512MB/1024MB 分片在混合并发下会长时间传不完、最终被服务端断开，
+     * 而 64MB 分片稳定。由 Provider 自己声明上限，CloudFileHelp 取
+     * {@code min(用户配置, 上限)}，用户不必知道每个盘的具体脾气。
+     */
+    default long maxChunkSizeBytes() {
+        return 0L;
+    }
+
     /** 账号唯一标识 */
     String id();
 
