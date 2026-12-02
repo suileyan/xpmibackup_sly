@@ -19,6 +19,16 @@ public final class UploadConfig {
     /** 失败 / 取消时等待在途分片任务结束的上限（秒） */
     public static final long DEFAULT_PART_STOP_WAIT_SECONDS = 15L;
 
+    /**
+     * 单文件「在途分片」的磁盘预算：并发片数 × 切片大小 不得超过此值。
+     *
+     * <p>为什么需要它：配置里并发与切片是两个独立字段，用户可以配出
+     * 「并发 32 × 切片 500MB」这种组合——引擎按 poolSize+2 留片，磁盘上会同时存在
+     * 34×500MB ≈ 17GB 临时分片，手机直接写爆。这里按预算反推并发上限，
+     * 作为**最后一道闸**：配置再怎么填，峰值也不会超过约 1GB + 两片。
+     */
+    public static final long DEFAULT_INFLIGHT_BUDGET_BYTES = 1024L * 1024 * 1024;
+
     private final int maxConcurrentParts;
     private final long leaseTtlMillis;
     private final long partStopWaitSeconds;
@@ -32,6 +42,19 @@ public final class UploadConfig {
     /** 按并发上限构造（租约 TTL / 等待上限用默认值） */
     public static UploadConfig of(int maxConcurrentParts) {
         return new UploadConfig(maxConcurrentParts, DEFAULT_LEASE_TTL_MILLIS, DEFAULT_PART_STOP_WAIT_SECONDS);
+    }
+
+    /**
+     * 按并发上限 + 切片大小构造：用 {@link #DEFAULT_INFLIGHT_BUDGET_BYTES} 反推并发上限。
+     * 例如切片 500MB → 并发最多 2；切片 64MB → 并发最多 16（再受用户配置上限约束）。
+     */
+    public static UploadConfig of(int maxConcurrentParts, long chunkSizeBytes) {
+        var parts = maxConcurrentParts;
+        if (chunkSizeBytes > 0) {
+            var byBudget = (int) Math.max(1L, DEFAULT_INFLIGHT_BUDGET_BYTES / chunkSizeBytes);
+            parts = Math.min(parts, byBudget);
+        }
+        return new UploadConfig(parts, DEFAULT_LEASE_TTL_MILLIS, DEFAULT_PART_STOP_WAIT_SECONDS);
     }
 
     /** 默认配置：串行 */

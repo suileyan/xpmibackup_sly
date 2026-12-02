@@ -357,7 +357,9 @@ public class SmbFileHelp {
         try (var fis = new FileInputStream(localFile); var fos = smbFile.getOutputStream()) {
             return streamCopyWithProgress(fis, fos, cb, taskId, baseWritten, totalSize);
         } finally {
-            try { smbFile.close(); } catch (Exception ignored) {}
+            try { smbFile.close(); } catch (Exception e) {
+                LogHelp.w(TAG, "SMB upload close failed: " + remotePath + " " + e.getMessage());
+            }
         }
     }
 
@@ -384,7 +386,9 @@ public class SmbFileHelp {
                 LogHelp.i(TAG, "SMB download done: " + remotePath + " bytes=" + total);
                 return "OK: " + remotePath + " -> " + localPath + " (" + total + " bytes)";
             } finally {
-                try { smbFile.close(); } catch (Exception ignored) {}
+                try { smbFile.close(); } catch (Exception e) {
+                    LogHelp.w(TAG, "SMB download close failed: " + remotePath + " " + e.getMessage());
+                }
             }
         }
     }

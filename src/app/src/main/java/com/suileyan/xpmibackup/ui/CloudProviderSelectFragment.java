@@ -46,8 +46,8 @@ public class CloudProviderSelectFragment extends Fragment {
                 getString(R.string.cloud_provider_gdrive),
                 getString(R.string.cloud_provider_gdrive_hint),
                 v -> openGDriveLogin()));
-        // 123 云盘已撤销支持（API 宿主迁移后建目录/上传链路不稳定，对外不可用）：
-        // 不再展示登录入口；ProviderRegistry 分发保留，存量 123 账号仍可被识别
+        // 123 云盘：不对外提供登录入口（产品决定，非技术原因）。ProviderRegistry 分发保留，
+        // 存量账号仍可被识别，但新手无法添加；上传也要额外开通「上传流量」，免费额度为 0。
         // list.addView(createProviderRow(R.drawable.ic_tab_cloud,
         //         getString(R.string.cloud_provider_123),
         //         getString(R.string.cloud_provider_123_hint),

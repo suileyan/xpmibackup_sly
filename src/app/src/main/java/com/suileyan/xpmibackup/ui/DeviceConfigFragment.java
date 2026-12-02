@@ -32,7 +32,8 @@ public class DeviceConfigFragment extends Fragment {
     private static final String TAG = "XpMiBackup";
 
     /** 并发/切片配置的合法上限：与 ConfigHelp 的钳制保持一致，避免保存后被静默截断 */
-    private static final int MAX_CHUNK_THREADS = 64;
+    /** 片级并发上限：8 是经验值（再高对单文件吞吐几乎无收益，只放大限流/502 与临时分片占用） */
+    private static final int MAX_CHUNK_THREADS = 8;
     private static final int MAX_ITEM_THREADS = 16;
     private static final int MAX_CHUNK_SIZE_MB = 1024;
 
@@ -87,7 +88,10 @@ public class DeviceConfigFragment extends Fragment {
         var cfg = com.suileyan.comm.ConfigHelp.load();
         etBackupPath.setText(cfg.optString("backup_path", ""));
         etMaxBackups.setText(cfg.optString("backup_max", "5"));
-        etChunkThreads.setText(String.valueOf(com.suileyan.comm.ConfigHelp.uploadMaxConcurrentParts()));
+        // 旧配置可能存着 32/64（历史上限 64）：显示时先按新上限收敛，否则用户一改任意字段就会
+        // 因为这一格超界而整页保存失败（parseRange 会拦截）。
+        etChunkThreads.setText(String.valueOf(Math.min(MAX_CHUNK_THREADS,
+                com.suileyan.comm.ConfigHelp.uploadMaxConcurrentParts())));
         etChunkSizeMb.setText(cfg.optString("chunk_size_mb", "64"));
         // 备份项并发走 ConfigHelp.itemThreads()：兼顾旧键 serial_upload（逐项备份）/ upload_threads
         etItemThreads.setText(String.valueOf(com.suileyan.comm.ConfigHelp.itemThreads()));

@@ -470,8 +470,15 @@ public class TianyiProvider implements CloudProvider {
                 LogHelp.w(TAG, "189 sessionKey 失效(InvalidSessionKey)"
                         + (refreshed ? "，刷新后仍失败需重新登录" : "，准备刷新会话重试") + ": "
                         + truncate(resp.body, 200));
+                // 文案要给用户可操作的方向：189 的 sessionKey 与登录来源 IP 绑定，
+                // 换网络（Wi-Fi ↔ 移动数据）或 IPv6 隐私地址轮换都会让「刷新后仍失败」。
+                if (refreshed && resp.body.contains("check ip error")) {
+                    throw new CloudException(CloudException.Kind.AUTH_EXPIRED,
+                            "189 登录态与当前网络 IP 不匹配（会话绑定的是登录时的 IP）："
+                                    + "请连回登录时的同一网络重试，或在本页重新登录");
+                }
                 throw new CloudException(CloudException.Kind.AUTH_EXPIRED,
-                        "189 InvalidSessionKey" + (refreshed ? "（刷新后仍失败）" : ""));
+                        "189 会话已失效" + (refreshed ? "（刷新后仍失败）：请重新登录" : ""));
             }
             // HIGH-10：不再把 sessionKey 前缀写进日志——它是会话凭据，截断不能消除风险
             LogHelp.e(TAG, "189 generateRsaKey HTTP " + resp.code

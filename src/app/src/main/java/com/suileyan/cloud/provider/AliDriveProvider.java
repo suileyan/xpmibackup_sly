@@ -489,7 +489,11 @@ public class AliDriveProvider implements CloudProvider {
                     var j = new JSONObject(resp.body);
                     code = j.optString("code", "");
                     message = j.optString("message", "");
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    // 解析失败会把 code/message 留空，历史实现静默跳过 → 错误被判成"未知失败"，
+                    // 与真正的空响应混在一起无从区分。这里至少留痕（不回显 token 类字段）。
+                    LogHelp.w(TAG, "阿里响应解析失败 HTTP " + resp.code + " path=" + path
+                            + " body=" + truncate(resp.body, 200));
                 }
             }
             // MED-08：5xx 属可重试错误，此前首轮即抛且无退避

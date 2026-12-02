@@ -87,6 +87,7 @@ public class UploadReliabilityT {
         test3PartFailedKeepsLocalFile();
         test4CommitAllowsDelete();
         testConfigClamp();
+        testConfigBudget();
         testLeaseExpiry();
 
         System.out.println();
@@ -221,6 +222,16 @@ public class UploadReliabilityT {
         check("UploadConfig 钳上界 999→64", UploadConfig.of(999).maxConcurrentParts() == 64);
         check("UploadConfig 2 → 非顺序", UploadConfig.of(2).maxConcurrentParts() == 2 && !UploadConfig.of(2).sequential());
         check("UploadConfig inFlightLimit == poolSize+2", UploadConfig.of(1).inFlightLimit() == 3);
+    }
+
+    /** 磁盘预算：并发 × 切片不得超 1GB，防止「32 并发 × 500MB 切片 = 17GB 临时分片」 */
+    static void testConfigBudget() {
+        var mb = 1024L * 1024L;
+        check("预算 32 并发 × 500MB → 2", UploadConfig.of(32, 500 * mb).maxConcurrentParts() == 2);
+        check("预算 32 并发 × 64MB → 16", UploadConfig.of(32, 64 * mb).maxConcurrentParts() == 16);
+        check("预算 1 并发 × 500MB → 1", UploadConfig.of(1, 500 * mb).maxConcurrentParts() == 1);
+        check("预算 0 切片 → 保留原并发", UploadConfig.of(8, 0).maxConcurrentParts() == 8);
+        check("预算 8 并发 × 8MB → 8（不超用户配置）", UploadConfig.of(8, 8 * mb).maxConcurrentParts() == 8);
     }
 
     /** 租约过期：进程被杀残留的陈旧租约不得永久阻塞删除（Crash Recovery 雏形） */

@@ -464,7 +464,8 @@ public class CloudFileHelp {
         // 这是单文件内的片级并发，与「备份项并发」（item_threads，项级，见 AIDLHook）相互独立。
         // 并发执行代码（线程池 + 背压信号量）保留在 PartUploadEngine 内，后续把并发调到 2/4 即可安全恢复。
         // 背压仍在：在途分片（已切好、尚未传完）最多 poolSize + 2 片，磁盘分片稳定在 (poolSize+2)×chunkSize 以内。
-        var uploadConfig = UploadConfig.of(ConfigHelp.uploadMaxConcurrentParts());
+        // 传入 chunkSize 让引擎用 1GB 预算反推并发：配置成「并发 32 × 切片 500MB」时会被折到 2，避免 17GB 临时分片。
+        var uploadConfig = UploadConfig.of(ConfigHelp.uploadMaxConcurrentParts(), chunkSize);
         var engine = new PartUploadEngine(uploadConfig, taskId, localFile.getAbsolutePath());
         // 本轮切出的分片文件清单：分片任务被 cancel 时它自己的 finally 不会执行，
         // 必须靠这份清单兜底删除（否则失败后会在盘上留下排队中的整批分片）

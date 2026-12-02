@@ -80,9 +80,9 @@ public class AccountConfigFragment extends Fragment {
                 }
                 tvEmpty.setVisibility(View.GONE);
                 for (var account : accounts) {
-                    // 115 网盘已撤销支持：账号列表隐藏（对外不可用）
+                    // 115 / 123 不对外提供：账号列表隐藏（同 115 策略）。
+                    // 123 的接口实现仍在 ProviderRegistry 里（存量账号可被识别），只是产品上不再露出
                     if (com.suileyan.cloud.CloudAccount.PROVIDER_115.equals(account.provider)) continue;
-                    // 123 云盘已撤销支持（接口不稳定）：账号列表隐藏，同 115 策略
                     if (com.suileyan.cloud.CloudAccount.PROVIDER_123.equals(account.provider)) continue;
                     // 老账号 uid 回填放在刷新时机执行（展示函数不再写盘，HIGH-04）
                     com.suileyan.cloud.AccountDisplay.healAccountUidIfNeeded(account);

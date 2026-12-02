@@ -183,7 +183,7 @@
     <string name="max_backup_count">Maximum backups</string>
     <string name="max_backup_count_description">Automatically delete older backups when exceeded. Use 0 to keep all.</string>
     <string name="upload_threads">Upload threads</string>
-    <string name="desc_upload_threads">Parallel chunk uploads per file (1-64, default 1 = sequential). Higher values use more bandwidth and are more likely to trigger cloud throttling/502; keep at 1</string>
+    <string name="desc_upload_threads">Parallel chunk uploads per file (1-8, default 1 = sequential). Higher values use more bandwidth and are more likely to trigger cloud throttling/502; the engine also caps in-flight chunks by chunk size (max ~1GB in total)</string>
     <string name="chunk_size_mb">Chunk size (MB, 0 disables chunking)</string>
     <string name="desc_chunk_size">Split uploads into chunks of this size; 0 disables chunking</string>
     <string name="item_threads">Concurrent backup items</string>
