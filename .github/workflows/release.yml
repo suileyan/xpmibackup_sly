@@ -17,6 +17,27 @@ permissions:
 # 电脑端接收器 mibackpc.exe：Go 交叉编译（纯标准库零 CGO，windows/amd64 一档即可）。
 # 产物经 artifact 传递给主 job 随 APK 一起发布；tag 与手动触发均构建。
 jobs:
+  # Windows 专有代码（net_udp_windows.go / diskspace_windows.go）在 ubuntu 上只做交叉编译，
+  # 不运行——issue #3 就是这么漏出去的：旧实现用 Go 1.22 在 Windows 上还没实现的 net.FileConn，
+  # 编译通过、运行时才报 "not supported by windows"，发现通道永远绑不上 8322。
+  # 这里用与发布产物相同的 Go 1.22 在真 Windows 上跑单测（含独占绑定回归）。
+  pc-exe-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.22'
+
+      - name: Test on Windows
+        run: |
+          cd pc
+          go vet ./...
+          go test ./... -count=1
+
   pc-exe:
     runs-on: ubuntu-latest
     steps:
@@ -56,7 +77,7 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: pc-exe
+    needs: [pc-exe, pc-exe-windows]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
