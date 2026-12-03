@@ -813,6 +813,41 @@ public class BaiduProvider implements CloudProvider {
         return "";
     }
 
+    /**
+     * 容量：GET /api/quota?checkfree=1&checkexpire=1（实测返回 total/used，单位字节）。
+     * 注意不要走 apiGet()——那个会附加 app_id 参数，quota 端点带它可能被判非法请求。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var url = HttpUrl.parse(API_BASE + "quota").newBuilder()
+                    .addQueryParameter("checkfree", "1")
+                    .addQueryParameter("checkexpire", "1")
+                    .build();
+            var req = new Request.Builder().url(url)
+                    .header("Cookie", cookie())
+                    .header("User-Agent", UA)
+                    .header("Referer", REFERER)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build();
+            var resp = execute(req);
+            if (resp.code < 200 || resp.code >= 300 || resp.body == null || resp.body.isEmpty()) {
+                LogHelp.w(TAG, "百度容量查询 HTTP " + resp.code);
+                return null;
+            }
+            var json = new JSONObject(resp.body);
+            if (json.optInt("errno", -1) != 0) {
+                LogHelp.w(TAG, "百度容量查询 errno=" + json.optInt("errno", -1));
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(json.optLong("used", -1L), json.optLong("total", 0L));
+        } catch (Exception e) {
+            LogHelp.w(TAG, "百度容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     /** GET：query 带 app_id + 业务参数 */
     private JSONObject apiGet(String path, Map<String, String> params) throws CloudException {
         return withRetry(() -> {

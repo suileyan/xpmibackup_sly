@@ -423,6 +423,36 @@ public class QuarkProvider implements CloudProvider {
         }
     }
 
+    /**
+     * 容量：GET /1/clouddrive/member 的 data.use_capacity / total_capacity（字节）。
+     *
+     * <p>老的 /capacity 端点已下线（404），/config 又不返回容量；/member 是当前唯一来源，
+     * 实测返回形如 {"data":{"use_capacity":12244488,"total_capacity":10737418240,...}}。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var params = new java.util.LinkedHashMap<String, String>();
+            params.put("pr", "ucpro");
+            params.put("fr", "pc");
+            params.put("uc_param_str", "");
+            var json = callApiGet("/member", params);
+            var data = json.optJSONObject("data");
+            if (data == null) {
+                return null;
+            }
+            var used = data.optLong("use_capacity", -1L);
+            var total = data.optLong("total_capacity", 0L);
+            if (used < 0L && total <= 0L) {
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(used, total);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "夸克容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     /** GET 封装（列表/容量） */
     private JSONObject callApiGet(String path, Map<String, String> params) throws CloudException {
         var resp = httpGet(API_BASE + path, apiHeaders(), params);

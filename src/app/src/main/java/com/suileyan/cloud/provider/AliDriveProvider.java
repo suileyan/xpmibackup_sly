@@ -465,6 +465,26 @@ public class AliDriveProvider implements CloudProvider {
     private static final int MAX_RETRY = 4;
 
     /** POST 业务 API：AccessTokenInvalid → 刷新重试；DeviceSessionSignatureInvalid → 注册设备重试 */
+    /**
+     * 容量：POST /v2/drive/get_default_drive 返回 used_size / total_size（字节）。
+     * 官方没有专门的 quota 端点，drive 对象自带这两个字段，是唯一可靠来源。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var json = request("/v2/drive/get_default_drive", new JSONObject());
+            var used = json.optLong("used_size", -1L);
+            var total = json.optLong("total_size", 0L);
+            if (used < 0L && total <= 0L) {
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(used, total);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "阿里容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     private JSONObject request(String path, JSONObject data) throws CloudException {
         var retriedRefresh = false;
         var retriedSession = false;

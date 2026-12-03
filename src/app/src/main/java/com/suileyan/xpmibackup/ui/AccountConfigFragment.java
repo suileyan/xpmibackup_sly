@@ -236,8 +236,13 @@ public class AccountConfigFragment extends Fragment {
                 // 容量是"锦上添花"的信息，失败绝不影响账号页
                 return;
             }
-            if (quota == null) return;
+            if (quota == null) {
+                // 没实现或查询失败：留一行便于核对哪家还没接上（不打扰用户，只在日志里）
+                com.suileyan.comm.LogHelp.d("XpMiBackup", "quota " + account.provider + " -> 不支持/查询失败");
+                return;
+            }
             final var q = quota;
+            com.suileyan.comm.LogHelp.i("XpMiBackup", "quota " + account.provider + " -> " + q.display());
             if (getActivity() == null) return;
             getActivity().runOnUiThread(() -> {
                 if (statusText.getParent() == null) return;

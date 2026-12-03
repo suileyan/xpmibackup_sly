@@ -458,6 +458,45 @@ public class TianyiProvider implements CloudProvider {
         }
     }
 
+    /**
+     * 容量：GET /api/portal/getUserSizeInfo.action?sessionKey=…
+     * 返回 {"userSizeInfo":{"usedSize":…,"totalSize":…}}（字节）。
+     *
+     * <p>该接口把 sessionKey 绑定到登录来源 IP：换网络/换地址族会直接回
+     * InvalidSessionKey（check ip error），这时正常返回 null 即可，
+     * 不要在 UI 层把它当成"凭证失效"——凭证检查走的是另一条链路。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            ensureSession();
+            var url = HttpUrl.parse(WEB_URL + "/api/portal/getUserSizeInfo.action").newBuilder()
+                    .addQueryParameter("sessionKey", sessionKey)
+                    .build();
+            var resp = execute(new Request.Builder().url(url)
+                    .header("User-Agent", UA)
+                    .header("Referer", WEB_URL + "/web/main/")
+                    .build());
+            if (resp.code < 200 || resp.code >= 300 || resp.body == null || resp.body.isEmpty()) {
+                return null;
+            }
+            var json = new JSONObject(resp.body);
+            var info = json.optJSONObject("userSizeInfo");
+            if (info == null) {
+                return null;
+            }
+            var used = info.optLong("usedSize", -1L);
+            var total = info.optLong("totalSize", 0L);
+            if (used < 0L && total <= 0L) {
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(used, total);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "189 容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     private RsaKey ensureRsaKeyInner(boolean refreshed) throws CloudException {
         var url = HttpUrl.parse(WEB_URL + "/api/security/generateRsaKey.action").newBuilder()
                 .addQueryParameter("sessionKey", sessionKey)
