@@ -358,6 +358,33 @@ public class GuangyaProvider implements CloudProvider {
         listCache.clear();
     }
 
+    /**
+     * 容量：POST /assets/v1/get_assets（首页显示容量用的就是这个接口）
+     * → data.totalSpaceSize / data.usedSpaceSize（字节）。
+     *
+     * <p>实测 200 + {"code":0,"data":{"totalSpaceSize":2199023255552,"usedSpaceSize":229390478,…}}，
+     * 同一响应里还带 vipStatus / highSpeedTraffic，这里只取容量。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var json = callApi("/assets/v1/get_assets", new JSONObject());
+            var data = json.optJSONObject("data");
+            if (data == null) {
+                return null;
+            }
+            var used = data.optLong("usedSpaceSize", -1L);
+            var total = data.optLong("totalSpaceSize", 0L);
+            if (used < 0L && total <= 0L) {
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(used, total);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "光鸭容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
     private JSONObject callApi(String path, JSONObject data) throws CloudException {
         for (var attempt = 0; ; attempt++) {
             var json = callApiOnce(path, data);

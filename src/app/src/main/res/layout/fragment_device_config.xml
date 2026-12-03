@@ -84,12 +84,27 @@
             android:padding="@dimen/card_padding"
             android:layout_marginBottom="@dimen/card_gap">
 
-            <TextView
-                style="@style/XmTextSection"
-                android:layout_width="wrap_content"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="@dimen/space_12"
-                android:text="@string/backup_section_upload" />
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="@dimen/space_12">
+
+                <TextView
+                    style="@style/XmTextSection"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/backup_section_upload" />
+
+                <TextView
+                    android:id="@+id/tv_upload_reserve_hint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textSize="11sp"
+                    android:textColor="@color/text_secondary" />
+            </LinearLayout>
 
             <TextView
                 style="@style/XmTextLabel"

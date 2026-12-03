@@ -39,6 +39,7 @@ public class DeviceConfigFragment extends Fragment {
     /** 通道上限里最小的那个（139 = 64MB）：仅用于保存时给用户一句提示，真正回落发生在上传时 */
     private static final int MIN_PROVIDER_CHUNK_CAP_MB = 64;
 
+    private TextView tvReserveHint;
     private EditText etBackupPath, etMaxBackups, etChunkThreads, etChunkSizeMb, etItemThreads;
     private Switch swLogEnabled;
 
@@ -59,10 +60,12 @@ public class DeviceConfigFragment extends Fragment {
         etChunkThreads = view.findViewById(R.id.et_chunk_threads);
         etChunkSizeMb = view.findViewById(R.id.et_chunk_size_mb);
         etItemThreads = view.findViewById(R.id.et_item_threads);
+        tvReserveHint = view.findViewById(R.id.tv_upload_reserve_hint);
         swLogEnabled = view.findViewById(R.id.sw_log_enabled);
 
         // 加载配置
         loadConfig();
+        updateReserveHint();
         com.suileyan.comm.LogHelp.i(TAG, "STARTUP DeviceConfigFragment onCreateView: " + (System.currentTimeMillis() - t0) + "ms");
 
         // 即时保存：任一字段失焦即校验并落盘（NEW-M-01 的校验保留，失败只提示不回滚输入）
@@ -111,6 +114,35 @@ public class DeviceConfigFragment extends Fragment {
      * 校验失败（NEW-M-01）只弹提示并保留用户输入，不静默回滚——否则用户看不到
      * 自己输错了什么，只会觉得"改了没生效"。
      */
+    /**
+     * 标题右侧「建议预留空间」：按当前切片大小与并发算出磁盘峰值，再加 2GB 余量。
+     *
+     * <p>峰值口径见 CloudFileHelp 的背压：在途分片 = 实际并发 + 2（排队额度），
+     * 外加切片器正在写、尚未提交的那一片，所以是 (N + 3) × 切片大小。
+     * 实际并发还要先被 1GB 预算折算：N = min(配置, 1GB / 切片)。
+     */
+    private void updateReserveHint() {
+        if (tvReserveHint == null) return;
+        var chunkMb = parseLongOr(etChunkSizeMb, 64L);
+        var cfgThreads = (int) parseLongOr(etChunkThreads, 1L);
+        var chunkBytes = Math.max(chunkMb, 1L) * 1024L * 1024L;
+        var byBudget = Math.max(1L, (1024L * 1024L * 1024L) / chunkBytes);
+        var effective = Math.min(Math.max(cfgThreads, 1L), byBudget);
+        var peak = (effective + 3L) * chunkBytes;
+        var suggest = peak + 2L * 1024L * 1024L * 1024L;
+        tvReserveHint.setText(getString(R.string.upload_reserve_hint,
+                com.suileyan.comm.TransferSpeed.human(suggest)));
+    }
+
+    private static long parseLongOr(EditText field, long fallback) {
+        try {
+            var text = field.getText() == null ? "" : field.getText().toString().trim();
+            return text.isEmpty() ? fallback : Long.parseLong(text);
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
     private void registerAutoSave(View view) {
         var fields = new EditText[]{
                 view.findViewById(R.id.et_backup_path),
@@ -126,6 +158,23 @@ public class DeviceConfigFragment extends Fragment {
                 }
             });
         }
+        // 切片大小 / 并发改动时，标题右侧的「建议预留」跟着变（不等落盘）
+        var reserveWatcher = new android.text.TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                updateReserveHint();
+            }
+
+            @Override
+            public void afterTextChanged(android.text.Editable s) {
+            }
+        };
+        etChunkThreads.addTextChangedListener(reserveWatcher);
+        etChunkSizeMb.addTextChangedListener(reserveWatcher);
         ((Switch) view.findViewById(R.id.sw_log_enabled)).setOnCheckedChangeListener((b, checked) -> saveConfig());
     }
 

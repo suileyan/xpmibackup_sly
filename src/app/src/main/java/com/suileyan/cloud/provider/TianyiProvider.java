@@ -482,12 +482,28 @@ public class TianyiProvider implements CloudProvider {
             var url = HttpUrl.parse(WEB_URL + "/api/portal/getUserSizeInfo.action").newBuilder()
                     .addQueryParameter("sessionKey", sessionKey)
                     .build();
-            var resp = execute(new Request.Builder().url(url)
+            var req = new Request.Builder()
                     .header("User-Agent", UA)
                     .header("Referer", WEB_URL + "/web/main/")
-                    .build());
+                    .url(url)
+                    .build();
+            var resp = execute(req);
+            // sessionKey 绑定登录来源 IP：换 Wi-Fi / 换地址族后服务端会回 400 InvalidSessionKey。
+            // 这种情况重走一次会话刷新链（换新 sessionKey 绑定当前 IP）再试一次，仍失败就静默降级。
+            if (resp.code >= 400 && resp.body != null && resp.body.contains("InvalidSessionKey")) {
+                LogHelp.w(TAG, "189 sessionKey 失效(check ip)，刷新会话后重试");
+                sessionKey = "";
+                ensureSession();
+                var retryUrl = HttpUrl.parse(WEB_URL + "/api/portal/getUserSizeInfo.action").newBuilder()
+                        .addQueryParameter("sessionKey", sessionKey)
+                        .build();
+                resp = execute(new Request.Builder().url(retryUrl)
+                        .header("User-Agent", UA)
+                        .header("Referer", WEB_URL + "/web/main/")
+                        .build());
+            }
             if (resp.code < 200 || resp.code >= 300 || resp.body == null || resp.body.isEmpty()) {
-                LogHelp.w(TAG, "189 容量查询 HTTP " + resp.code);
+                LogHelp.w(TAG, "189 容量查询 HTTP " + resp.code + " body=" + truncate(resp.body, 160));
                 return null;
             }
             var cloud = xmlBetween(resp.body, "<cloudCapacityInfo>", "</cloudCapacityInfo>");

@@ -44,6 +44,7 @@
     <string name="title_backup_config">备份</string>
 
     <string name="backup_section_basic">备份参数</string>
+    <string name="upload_reserve_hint">建议预留 %1$s</string>
     <string name="backup_section_upload">上传与切片</string>
     <string name="backup_path">备份路径</string>
     <string name="backup_path_description">在云端存储的起始路径</string>
@@ -153,6 +154,15 @@
     <string name="active_account_mark">当前目标</string>
     <string name="set_active">设为活跃</string>
     <string name="edit_account">编辑</string>
+    <string name="backup_history_loading_hint">正在读取云端备份…</string>
+    <string name="backup_history_loading">正在读取云端备份…</string>
+    <string name="backup_history_empty">该云盘还没有备份</string>
+    <string name="backup_history_failed">读取失败：%1$s</string>
+    <string name="delete_backup">删除</string>
+    <string name="delete_backup_title">删除这份备份</string>
+    <string name="delete_backup_message">将删除云端「%1$s」整份备份，且无法恢复。确定继续？</string>
+    <string name="backup_delete_ok">已删除</string>
+    <string name="backup_delete_failed">删除失败：%1$s</string>
     <string name="delete_account">删除</string>
     <string name="toast_no_active_account">请先添加并激活一个账号</string>
     <string name="toast_account_saved">账号已保存</string>

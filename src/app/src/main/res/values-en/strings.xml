@@ -87,6 +87,15 @@
     <string name="active_account_mark">Active</string>
     <string name="set_active">Set active</string>
     <string name="edit_account">Edit</string>
+    <string name="backup_history_loading_hint">Reading backups…</string>
+    <string name="backup_history_loading">Loading backups…</string>
+    <string name="backup_history_empty">No backups on this drive yet</string>
+    <string name="backup_history_failed">Failed to load: %1$s</string>
+    <string name="delete_backup">Delete</string>
+    <string name="delete_backup_title">Delete this backup</string>
+    <string name="delete_backup_message">This deletes the whole backup "%1$s" in the cloud and cannot be undone. Continue?</string>
+    <string name="backup_delete_ok">Deleted</string>
+    <string name="backup_delete_failed">Delete failed: %1$s</string>
     <string name="delete_account">Delete</string>
     <string name="toast_no_active_account">Please add and activate an account first.</string>
     <string name="toast_account_saved">Account saved.</string>
@@ -180,6 +189,7 @@
     <string name="toast_webview_no_auth">No login info detected. Please finish login and try again.</string>
 
     <string name="backup_section_basic">Backup</string>
+    <string name="upload_reserve_hint">Reserve %1$s</string>
     <string name="backup_section_upload">Upload &amp; chunking</string>
     <string name="backup_path">Backup path</string>
     <string name="backup_path_description">Root path used in cloud storage</string>

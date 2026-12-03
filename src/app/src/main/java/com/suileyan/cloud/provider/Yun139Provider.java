@@ -142,6 +142,78 @@ public class Yun139Provider implements CloudProvider {
         return TYPE;
     }
 
+    /** 用户域容量接口所在节点（与文件节点 personal-* 不同域，实测 personal 节点对该路径返回 404） */
+    private static final String USER_HOST = "https://user-njs.yun.139.com";
+    /** userDomainId 缓存：登录态不变时它也不变，省掉每次进页面多打一次 status/query */
+    private volatile String cachedUserDomainId = "";
+
+    /**
+     * 容量：先取 userDomainId，再查个人云磁盘信息。
+     *
+     * <pre>
+     * POST {USER_HOST}/user/status/query                 → data.userDomainId
+     * POST {USER_HOST}/user/disk/getPersonalDiskInfo     → data.diskSize / data.freeDiskSize（单位 **MB**）
+     * </pre>
+     *
+     * <p>两个字段都是字符串形式的 MB（实测 diskSize="20480" = 20 GiB、freeDiskSize="6110"），
+     * 换回字节后再交给 CloudQuota。个人云不看家庭云——备份写的是个人云这块。
+     */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var id = userDomainId();
+            if (id.isEmpty()) {
+                return null;
+            }
+            var json = callApiAt(USER_HOST, "/user/disk/getPersonalDiskInfo",
+                    new JSONObject().put("userDomainId", id));
+            var data = json.optJSONObject("data");
+            if (data == null) {
+                LogHelp.w(TAG, "139 容量响应缺少 data: " + truncate(json.toString(), 200));
+                return null;
+            }
+            var diskMb = parseMb(data.optString("diskSize", ""));
+            var freeMb = parseMb(data.optString("freeDiskSize", ""));
+            if (diskMb <= 0L) {
+                return null;
+            }
+            var mb = 1024L * 1024L;
+            var usedMb = Math.max(0L, diskMb - freeMb);
+            return new com.suileyan.cloud.CloudQuota(usedMb * mb, diskMb * mb);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "139 容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** 取 userDomainId（status/query 返回），失败返回空串 */
+    private String userDomainId() {
+        var cached = cachedUserDomainId;
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
+        }
+        try {
+            var json = callApiAt(USER_HOST, "/user/status/query", new JSONObject());
+            var data = json.optJSONObject("data");
+            var id = data == null ? "" : data.optString("userDomainId", "");
+            if (!id.isEmpty()) {
+                cachedUserDomainId = id;
+            }
+            return id;
+        } catch (Exception e) {
+            LogHelp.w(TAG, "139 userDomainId 获取失败: " + e.getMessage());
+            return "";
+        }
+    }
+
+    private static long parseMb(String text) {
+        try {
+            return Long.parseLong(text.trim());
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
     /** 单分片上限 64MB：见类头注释（大分片在该通道上会被服务端中途断开） */
     @Override
     public long maxChunkSizeBytes() {
@@ -420,11 +492,15 @@ public class Yun139Provider implements CloudProvider {
 
     /** 调用 139 JSON API（personal 新 API 体系：x-yun-* 头 + Mcloud-Sign=ts,rand,sign） */
     private JSONObject callApi(String path, JSONObject body) throws CloudException {
+        return callApiAt(apiBase(), path, body);
+    }
+
+    /** 指定主机的调用：容量相关的接口在 user-njs 节点上，与个人云文件节点（personal-*）不是同一个域 */
+    private JSONObject callApiAt(String base, String path, JSONObject body) throws CloudException {
         var bodyStr = body != null ? body.toString() : "";
         var ts = Yun139Login.currentTimestamp();
         var rand = Yun139Login.randomString(16);
         var sign = Yun139Login.calSign(bodyStr, ts, rand);
-        var base = apiBase();
         var builder = new Request.Builder()
                 .url(base + path)
                 .header("Accept", "application/json, text/plain, */*")
