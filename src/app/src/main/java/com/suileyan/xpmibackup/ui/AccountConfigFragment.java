@@ -224,16 +224,29 @@ public class AccountConfigFragment extends Fragment {
      *
      * <p>Provider 没实现（quota() 返回 null）就什么都不显示——不显示假数据。
      */
+    /** 容量结果缓存：accountId → [时间戳, 已拉取]；重复进入页面 60 秒内不再打接口 */
+    private static final java.util.Map<String, Long> QUOTA_FETCHED_AT = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long QUOTA_TTL_MS = 60_000L;
+
     private void startQuotaFetch(CloudAccount account, TextView statusText) {
+        // 去重：账号行会因为 onCreateView/onResume 等被重建，同一账号短时间内会查两次以上
+        var last = QUOTA_FETCHED_AT.get(account.id);
+        if (last != null && System.currentTimeMillis() - last < QUOTA_TTL_MS) {
+            return;
+        }
+        QUOTA_FETCHED_AT.put(account.id, System.currentTimeMillis());
         Async.run("quota-" + account.id, () -> {
             var quota = (com.suileyan.cloud.CloudQuota) null;
             try {
-                var provider = com.suileyan.cloud.ProviderRegistry.get(account.id);
+                // 必须用 forAccount：get(id) 收的是方案 id，按 account.id 传会直接抛
+                var provider = com.suileyan.cloud.ProviderRegistry.forAccount(account);
                 if (provider != null) {
                     quota = provider.quota();
                 }
             } catch (Exception e) {
-                // 容量是"锦上添花"的信息，失败绝不影响账号页
+                // 容量是"锦上添花"的信息，失败绝不影响账号页；但必须留痕，否则无从判断是"没实现"还是"炸了"
+                com.suileyan.comm.LogHelp.w("XpMiBackup",
+                        "quota " + account.provider + " -> 异常: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 return;
             }
             if (quota == null) {

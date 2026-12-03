@@ -460,11 +460,20 @@ public class TianyiProvider implements CloudProvider {
 
     /**
      * 容量：GET /api/portal/getUserSizeInfo.action?sessionKey=…
-     * 返回 {"userSizeInfo":{"usedSize":…,"totalSize":…}}（字节）。
      *
-     * <p>该接口把 sessionKey 绑定到登录来源 IP：换网络/换地址族会直接回
-     * InvalidSessionKey（check ip error），这时正常返回 null 即可，
-     * 不要在 UI 层把它当成"凭证失效"——凭证检查走的是另一条链路。
+     * <p>**返回的是 XML 不是 JSON**（实测）：
+     * <pre>
+     * &lt;capacityInfoVO&gt;&lt;totalSize&gt;64424509440&lt;/totalSize&gt;
+     *   &lt;cloudCapacityInfo&gt;&lt;totalSize&gt;32212254720&lt;/totalSize&gt;
+     *     &lt;usedSize&gt;222824896&lt;/usedSize&gt;…&lt;/cloudCapacityInfo&gt;
+     *   &lt;familyCapacityInfo&gt;…&lt;/familyCapacityInfo&gt;
+     * &lt;/capacityInfoVO&gt;
+     * </pre>
+     * 取 cloudCapacityInfo（个人云，也就是备份实际写入的那块），不取 totalSize 顶层值（含家庭云）。
+     *
+     * <p>该接口把 sessionKey 绑定登录来源 IP：换网络/换地址族会回
+     * InvalidSessionKey（check ip error），此时按"查询失败"静默处理，
+     * 不要在 UI 层当成凭证失效——凭证有效性是另一条链路判定的。
      */
     @Override
     public com.suileyan.cloud.CloudQuota quota() {
@@ -478,23 +487,40 @@ public class TianyiProvider implements CloudProvider {
                     .header("Referer", WEB_URL + "/web/main/")
                     .build());
             if (resp.code < 200 || resp.code >= 300 || resp.body == null || resp.body.isEmpty()) {
+                LogHelp.w(TAG, "189 容量查询 HTTP " + resp.code);
                 return null;
             }
-            var json = new JSONObject(resp.body);
-            var info = json.optJSONObject("userSizeInfo");
-            if (info == null) {
+            var cloud = xmlBetween(resp.body, "<cloudCapacityInfo>", "</cloudCapacityInfo>");
+            if (cloud.isEmpty()) {
+                LogHelp.w(TAG, "189 容量响应缺少 cloudCapacityInfo: " + truncate(resp.body, 300));
                 return null;
             }
-            var used = info.optLong("usedSize", -1L);
-            var total = info.optLong("totalSize", 0L);
+            // 注意用带尖括号的精确标签：同一段 XML 里还有 <mail189UsedSize>，前缀匹配会误取
+            var used = parseLong(xmlBetween(cloud, "<usedSize>", "</usedSize>"), -1L);
+            var total = parseLong(xmlBetween(cloud, "<totalSize>", "</totalSize>"), 0L);
             if (used < 0L && total <= 0L) {
                 return null;
             }
+            LogHelp.i(TAG, "189 容量 个人云 " + used + "/" + total + " 字节");
             return new com.suileyan.cloud.CloudQuota(used, total);
         } catch (Exception e) {
             LogHelp.w(TAG, "189 容量查询失败: " + e.getMessage());
             return null;
         }
+    }
+
+    /** 取 first 与 last 之间的子串；找不到返回空串 */
+    private static String xmlBetween(String text, String startTag, String endTag) {
+        if (text == null) {
+            return "";
+        }
+        var i = text.indexOf(startTag);
+        if (i < 0) {
+            return "";
+        }
+        i += startTag.length();
+        var j = text.indexOf(endTag, i);
+        return j < 0 ? "" : text.substring(i, j);
     }
 
     private RsaKey ensureRsaKeyInner(boolean refreshed) throws CloudException {
