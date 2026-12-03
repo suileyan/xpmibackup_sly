@@ -249,6 +249,7 @@
     <string name="toast_quark_login_incomplete">登录未完成或会话无效，请确认已进入夸克网盘界面后再点完成</string>
     <string name="relogin_account">重新登录</string>
     <string name="cred_checking">正在检查凭证…</string>
+    <string name="cred_valid_with_quota">凭证有效 · %1$s</string>
     <string name="cred_valid">✓ 凭证有效</string>
     <string name="cred_weak">⚠ 可连接，但缺少刷新凭据，建议重新登录</string>
     <string name="cred_invalid">✗ 凭证失效，需重新登录</string>

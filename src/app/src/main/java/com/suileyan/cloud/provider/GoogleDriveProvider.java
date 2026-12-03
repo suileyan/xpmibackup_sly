@@ -135,6 +135,39 @@ public class GoogleDriveProvider implements CloudProvider {
         return true;
     }
 
+    /** 容量：about.get 的 storageQuota 字段（limit 缺省表示不限，如 Workspace） */
+    @Override
+    public com.suileyan.cloud.CloudQuota quota() {
+        try {
+            var url = HttpUrl.parse(API_BASE + "/about").newBuilder()
+                    .addQueryParameter("fields", "storageQuota(limit,usage)")
+                    .build();
+            var resp = request("GET", url.toString(), null);
+            var q = resp.optJSONObject("storageQuota");
+            if (q == null) {
+                return null;
+            }
+            var usage = parseLongSafe(q.optString("usage", "0"));
+            var limit = parseLongSafe(q.optString("limit", "0"));
+            // usage 拿不到就别显示（0 已用是合法值，但 limit=0 且 usage=0 通常是解析失败）
+            if (usage <= 0L && limit <= 0L) {
+                return null;
+            }
+            return new com.suileyan.cloud.CloudQuota(usage, limit);
+        } catch (Exception e) {
+            LogHelp.w(TAG, "Google Drive 容量查询失败: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private static long parseLongSafe(String text) {
+        try {
+            return Long.parseLong(text == null ? "" : text.trim());
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
     // ========== 目录与列表 ==========
 
     @Override

@@ -208,6 +208,40 @@ public class AccountConfigFragment extends Fragment {
                 // 行可能已被移除/重建（Fragment 重绘），通过 tag 兜底防止更新到孤儿 view
                 if (statusText.getParent() == null) return;
                 applyCredentialStatus(status, statusText, btnRelogin);
+                // 凭据有效才去查容量：失效时查必然失败，还会白打一次接口
+                if (status == CredentialChecker.Status.VALID) {
+                    startQuotaFetch(account, statusText);
+                }
+            });
+        });
+    }
+
+    /**
+     * 异步拉取容量，追加到「凭证有效」后面（形如「凭证有效 · 9.5/10.0 GB」）。
+     *
+     * <p>为什么单独一次请求、而不是塞进 CredentialChecker：容量查询在各家的成本不同
+     * （有的要走 OSS/网关），凭证有效性只需一次轻量调用，混在一起会让账号页变慢。
+     *
+     * <p>Provider 没实现（quota() 返回 null）就什么都不显示——不显示假数据。
+     */
+    private void startQuotaFetch(CloudAccount account, TextView statusText) {
+        Async.run("quota-" + account.id, () -> {
+            var quota = (com.suileyan.cloud.CloudQuota) null;
+            try {
+                var provider = com.suileyan.cloud.ProviderRegistry.get(account.id);
+                if (provider != null) {
+                    quota = provider.quota();
+                }
+            } catch (Exception e) {
+                // 容量是"锦上添花"的信息，失败绝不影响账号页
+                return;
+            }
+            if (quota == null) return;
+            final var q = quota;
+            if (getActivity() == null) return;
+            getActivity().runOnUiThread(() -> {
+                if (statusText.getParent() == null) return;
+                statusText.setText(getString(R.string.cred_valid_with_quota, q.display()));
             });
         });
     }

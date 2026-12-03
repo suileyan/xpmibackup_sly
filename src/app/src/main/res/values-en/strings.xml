@@ -247,6 +247,7 @@
     <string name="relogin_account">Re-login</string>
     <string name="toast_quark_login_incomplete">Login incomplete or session invalid. Please make sure you have entered the Quark Drive page, then tap Done.</string>
     <string name="cred_checking">Checking credentials...</string>
+    <string name="cred_valid_with_quota">Valid · %1$s</string>
     <string name="cred_valid">Credentials valid</string>
     <string name="cred_weak">Connected, but no refresh token. Re-login recommended.</string>
     <string name="cred_invalid">Credentials expired. Re-login required.</string>

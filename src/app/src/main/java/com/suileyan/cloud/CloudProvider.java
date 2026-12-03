@@ -67,4 +67,14 @@ public interface CloudProvider {
     default boolean isLoggedIn() {
         return true;
     }
+
+    /**
+     * 查询账号容量（已用 / 总量），供「云盘账号」页在「凭证有效」后显示。
+     *
+     * <p>返回 null = 该通道还没有可靠的配额接口（不显示，而不是显示假数据）。
+     * 实现方必须自己控制超时，调用方是在后台线程里并发拉取的。
+     */
+    default CloudQuota quota() {
+        return null;
+    }
 }
