@@ -393,11 +393,15 @@ public class MainActivity extends Activity {
                 .setView(view)
                 .setCancelable(true)
                 .create();
-        // 下载 APK：固定指向蓝奏云分享链接（国内可达）；config.ini download_url 可覆盖
+        // 下载最新版：固定指向蓝奏云分享链接（国内可达）；config.ini download_url 可覆盖。
+        // 蓝奏云的文件夹分享不会自动填提取码，点击时直接复制到剪贴板，用户打开网页粘贴即可。
         view.findViewById(R.id.btn_update_download).setOnClickListener(v -> {
             dialog.dismiss();
-            openUpdateBrowser(UpdateChecker.apkDownloadUrl());
             var pwd = UpdateChecker.apkDownloadPassword();
+            if (!pwd.isEmpty()) {
+                copyToClipboard(pwd);
+            }
+            openUpdateBrowser(UpdateChecker.apkDownloadUrl());
             if (!pwd.isEmpty()) {
                 Toast.makeText(this, getString(R.string.update_download_pwd_toast, pwd),
                         Toast.LENGTH_LONG).show();
@@ -414,6 +418,18 @@ public class MainActivity extends Activity {
     }
 
     /** 打开浏览器（无浏览器应用时捕获异常提示） */
+    /** 复制文本到剪贴板（API 30+ 无提示；给个 Toast 兜底告知已复制） */
+    private void copyToClipboard(String text) {
+        try {
+            var cm = (android.content.ClipboardManager) getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("miback-pwd", text));
+            }
+        } catch (Exception e) {
+            com.suileyan.comm.LogHelp.w("XpMiBackup", "复制提取码失败: " + e.getMessage());
+        }
+    }
+
     private void openUpdateBrowser(String url) {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));

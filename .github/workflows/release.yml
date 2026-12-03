@@ -198,6 +198,15 @@ jobs:
           name: mibackpc-exe
           path: pc/dist
 
+      # 与 APK 命名对齐：发布页上两个产物都带版本号，用户下载后不必猜自己是哪一版
+      - name: Rename PC exe to include version
+        run: |
+          cd pc/dist
+          VERSION="${{ steps.apkname.outputs.base }}"
+          VERSION="${VERSION#miback_sly-}"
+          mv mibackpc.exe "mibackpc-${VERSION}.exe"
+          ls -la
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -230,7 +239,7 @@ jobs:
         with:
           files: |
             src/app/build/outputs/apk/release/*.apk
-            pc/dist/mibackpc.exe
+            pc/dist/mibackpc-*.exe
           # tag 含 "-"（如 v0.9.0-beta.1）→ pre-release；正式版（vX.Y.Z）→ 普通 Release
           prerelease: ${{ contains(github.ref_name, '-') }}
           # body_path 的正文会被 API 前置到自动生成的 commit 列表之前

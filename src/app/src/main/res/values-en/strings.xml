@@ -31,7 +31,7 @@
     <string name="about_new_version">New version v%1$s available. Download now?</string>
     <string name="about_check_failed">Check failed. Please try again later.</string>
     <string name="about_open_browser">GitHub Releases</string>
-    <string name="about_download_apk">Download APK (123)</string>
+    <string name="about_download_apk">Download latest</string>
     <string name="update_dialog_title">Update Available</string>
     <string name="update_dialog_message">Version v%1$s is available. Download now?</string>
     <string name="tab_device_config">Backup config</string>
@@ -204,7 +204,7 @@
     <string name="desc_item_threads">How many backup items upload at once (1-16); set 1 to finish one item before starting the next</string>
     <string name="write_error_log">Write error logs</string>
     <string name="log_path_hint">/sdcard/MIUI/backup/logs/yyyyMMdd.log</string>
-    <string name="update_download_pwd_toast">Access code: %1$s</string>
+    <string name="update_download_pwd_toast">Access code copied: %1$s</string>
     <string name="hint_auto_save">Changes are saved automatically</string>
     <string name="toast_chunk_size_will_clamp">Saved. Note: 139 caps a chunk at %1$dMB, so it will fall back for that drive</string>
     <string name="save_config">Save configuration</string>

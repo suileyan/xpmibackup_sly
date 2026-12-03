@@ -31,7 +31,7 @@
     <string name="about_new_version">发现新版本 v%1$s，是否前往下载？</string>
     <string name="about_check_failed">检查失败，请稍后重试</string>
     <string name="about_open_browser">GitHub 发布页</string>
-    <string name="about_download_apk">下载 APK（123 网盘）</string>
+    <string name="about_download_apk">下载最新版</string>
     <string name="update_dialog_title">发现新版本</string>
     <string name="update_dialog_message">新版本 v%1$s 已发布，是否前往下载？</string>
     <string name="tab_device_config">备份配置</string>
@@ -59,7 +59,7 @@
     <string name="desc_item_threads">同时上传的备份项个数（1-16）；设为 1 即逐项备份，一项传完再传下一项</string>
     <string name="write_error_log">写入错误日志</string>
     <string name="log_path_hint">/sdcard/MIUI/backup/logs/年月日.log</string>
-    <string name="update_download_pwd_toast">提取码：%1$s</string>
+    <string name="update_download_pwd_toast">提取码已复制：%1$s</string>
     <string name="hint_auto_save">修改后自动保存，无需点击保存</string>
     <string name="toast_chunk_size_will_clamp">已保存。注意：139 云盘单分片上限 %1$dMB，备份到该盘时会自动回落</string>
     <string name="save_config">保存配置</string>
