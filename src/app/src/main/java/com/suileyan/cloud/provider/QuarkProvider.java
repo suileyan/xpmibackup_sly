@@ -394,7 +394,16 @@ public class QuarkProvider implements CloudProvider {
             throw new CloudException(CloudException.Kind.AUTH_EXPIRED, "夸克认证失败 HTTP " + resp.code);
         }
         if (resp.code < 200 || resp.code >= 300) {
-            throw new CloudException(CloudException.Kind.REMOTE, "夸克 API HTTP " + resp.code + ": " + truncate(resp.body, 200));
+            // 空间不足：HTTP 400 + code=32003，报文形如
+            // {"code":32003,"message":"capacity limit[use(10,212,791,816)+file(536,870,912)>limit(10,737,418,240)]"}
+            // 原样抛给用户等于没说，翻成可操作提示（与 123 的 5086、139 的 04000012 一致）
+            var body = resp.body == null ? "" : resp.body;
+            if (body.contains("capacity limit") || body.contains("32003")) {
+                throw new CloudException(CloudException.Kind.REMOTE,
+                        "夸克云盘空间不足，无法继续上传：请清理云盘（删除旧备份目录等）后重试。"
+                                + "原始报文: " + truncate(body, 200));
+            }
+            throw new CloudException(CloudException.Kind.REMOTE, "夸克 API HTTP " + resp.code + ": " + truncate(body, 200));
         }
         try {
             var json = new JSONObject(resp.body);
