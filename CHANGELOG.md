@@ -2,6 +2,39 @@
 
 本文件记录各版本的主要变更；完整 commit 级明细见 [GitHub Releases](https://github.com/suileyan/xpmibackup_sly/releases)。
 
+## v1.2.0（2026-12-03）· 云盘容量与备份历史管理
+
+云盘页能直接看到「已用/总容量」，点开账号还能查看并删除该云盘上的历次备份；同时修复夸克签名、Windows 端发现通道、速率角标等一批线上反馈的问题。
+
+### 云盘容量（新增）
+
+- 云盘账号卡片在「凭证有效」右侧显示「已用/总容量」，容量与凭证状态是两个独立控件，互不覆盖
+- 已接入真实配额接口：**百度**（`/api/quota`）、**阿里云盘**（`/v2/drive/get_default_drive`）、**夸克**（`/1/clouddrive/member`）、**天翼**（`/api/portal/getUserSizeInfo.action`）、**光鸭**（`/assets/v1/get_assets`）、**Google Drive**（`about.storageQuota`）、**移动云盘 139**（`/user/disk/getPersonalDiskInfo`）
+- 天翼返回的是 **XML**（`cloudCapacityInfo` 为个人云）；139 需先取 `userDomainId`，两个接口都在 `user-njs` 节点，与文件节点不同域
+- **沃盘暂不支持**：其前端不含配额接口、请求体加密，拿不到可靠方法名——宁可不显示也不猜数字
+- 结果按账号缓存（成功 60 秒 / 失败 20 秒）；视图按账号 ID 绑定"当前那一行"，异步返回不会写到已废弃的控件上
+
+### 备份历史与删除（新增）
+
+- 点账号卡片展开该云盘的备份目录（`MIUI/backup/<时间戳>`），按时间倒序，可逐份删除
+- 删除带二次确认，直接删整份云端备份、不可恢复
+- 点击即展开并显示 loading（转圈 + 文案），数据回来只做内容淡入；展开 / 收起 / 删除 / 刷新均有过渡动画
+
+### 建议预留空间（新增）
+
+- 「备份配置 → 上传与切片」标题右侧实时显示建议预留空间：`(实际并发 + 3) × 切片大小 + 2GB`，改切片或并发即时刷新
+
+### 上传与通道修复
+
+- **夸克签名**：OSS 的 canonical resource 用的是真实 bucket（`ccp-…`），而接口下发的是 CDN 前缀（`ul-zb`/`ul-sz`），导致每片都 403 `SignatureDoesNotMatch`。改为从 403 报文里学习真实 bucket，并**按前缀分别记**（同一账号的文件可能落在不同 region）。修复「15GB 微信备份整晚零成功、进度 5.2~7.1G 来回横跳」
+- **夸克空间不足**：`code=32003 capacity limit` 不再抛出整段 JSON，改为可操作提示
+- **139 分片**：单分片上限 64MB（512MB/1024MB 会在服务端回收连接前传不完），单片重试 + 总超时；修复 12.94GiB 微信三轮零完成
+- **mibackpc（Windows）**：修复 UDP 发现通道永远绑定失败——旧实现用 `net.FileConn` 包装裸 socket，而 Go 1.22 在 Windows 上该函数仍是 TODO（`not supported by windows`），每个发布版都带着这个缺陷。改为 `net.ListenConfig.Control` 在 bind 前设 `SO_EXCLUSIVEADDRUSE`；CI 新增真实 Windows 测试任务
+- **SMB**：建连按 tcp / negotiate / auth / tree 分阶段打点与错误码；单次超时 60s→15s；`ERR_SMB_LOCALNET` 仅用于 TCP 阶段失败（不再把所有 SMB 失败都解释成"被系统拦截"）
+- **速率角标**：分片内按字节上报进度；速率改为写入侧按"增量 ÷ 真实间隔"计算（各协议上报间隔 0.3~15 秒不等），修复长时间显示 `--`
+- **光鸭**：恢复时被限流（code=127）加入退避重试；目录列表短缓存
+- **接口对齐**：123 / 沃盘 / 夸克 / 天翼 对齐 2026-12 线上基线；上传可靠性重构（租约 / 删除守卫 / 分片引擎 / 结构化错误）
+
 ## v1.1.0（2026-09-28）· 新增 Google Drive 通道
 
 新增第 12 个传输通道（谷歌云端硬盘）；底栏新增悬浮 dock 样式；上传并发与切片配置收敛；并集中修复首轮真机实测暴露的缺陷。

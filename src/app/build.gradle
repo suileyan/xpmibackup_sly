@@ -37,8 +37,8 @@ android {
         // Android 9~10 的 legacy 存储权限分支已按 v0.9.1 决策移除（见 docs/ANDROID-VERSION-MATRIX.md）
         minSdk 30
         targetSdk 37
-        versionCode 10100
-        versionName "1.1.0"
+        versionCode 10200
+        versionName "1.2.0"
 
         // Google Drive 内置 OAuth 客户端（空串 = 未配置，登录页会要求用户自填）
         buildConfigField "String", "GDRIVE_CLIENT_ID", javaStr(gdriveClientId)
