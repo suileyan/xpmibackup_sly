@@ -131,6 +131,10 @@
     <string name="toast_profile_name_required">请输入配置名称</string>
     <string name="toast_profile_saved">方案已保存并激活</string>
     <string name="toast_profile_test_failed">连接失败，未保存</string>
+    <string name="webdav_insecure_tls_title">自签证书</string>
+    <string name="webdav_insecure_tls_desc">内网 NAS 的 WebDAV 常用自签证书，系统默认不信任，开启后不再校验证书链（仅建议在可信局域网使用）</string>
+    <string name="webdav_insecure_tls_switch">允许自签证书（不校验 HTTPS 证书链）</string>
+    <string name="webdav_err_cert_untrusted">HTTPS 证书不被信任（NAS 自签证书）：可打开上方「允许自签证书」，或把地址改成 http</string>
     <string name="smb_err_share_not_found">共享文件夹不存在或名称错误，请检查「共享文件夹」配置（例: public）</string>
     <string name="smb_err_share_no_permission">共享文件夹存在但无访问权限，请确认账号对该共享目录有读取权限</string>
     <string name="smb_err_rejected">SMB 服务器拒绝了访问请求，请检查服务器配置</string>

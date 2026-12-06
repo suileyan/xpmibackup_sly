@@ -350,6 +350,27 @@
                         android:hint="@string/password"
                         android:imeOptions="actionDone"
                         android:inputType="textPassword" />
+
+                    <TextView
+                        style="@style/XmTextLabel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/field_gap"
+                        android:layout_marginBottom="@dimen/label_gap"
+                        android:text="@string/webdav_insecure_tls_title" />
+
+                    <TextView
+                        style="@style/XmTextCaption"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="@dimen/space_8"
+                        android:text="@string/webdav_insecure_tls_desc" />
+
+                    <Switch
+                        android:id="@+id/sw_webdav_insecure_tls"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/webdav_insecure_tls_switch" />
                 </LinearLayout>
             </LinearLayout>
         </LinearLayout>

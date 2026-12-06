@@ -62,6 +62,7 @@ public class ServiceConfigFragment extends Fragment {
     private TextView tvScriptHelp;
     private EditText etSmbServer, etSmbPort, etSmbShare, etSmbUser, etSmbPass;
     private EditText etWebdavUrl, etWebdavUser, etWebdavPass;
+    private android.widget.Switch swWebdavInsecureTls;
     private EditText etCustomScript;
     private Button btnSave;
     private LinearLayout testingPanel;
@@ -108,6 +109,7 @@ public class ServiceConfigFragment extends Fragment {
         etWebdavUrl = view.findViewById(R.id.et_webdav_url);
         etWebdavUser = view.findViewById(R.id.et_webdav_user);
         etWebdavPass = view.findViewById(R.id.et_webdav_pass);
+        swWebdavInsecureTls = view.findViewById(R.id.sw_webdav_insecure_tls);
         etCustomScript = view.findViewById(R.id.et_custom_script);
         etCustomScript.setVerticalScrollBarEnabled(true);
         // 智能滚动协调：脚本内容可内部滚动时才拦截父级 ScrollView（否则页面可下滑，
@@ -264,6 +266,8 @@ public class ServiceConfigFragment extends Fragment {
         etSmbUser.setText(profile.params.getOrDefault("smb_user", ""));
         etWebdavUrl.setText(profile.params.getOrDefault("webdav_url", ""));
         etWebdavUser.setText(profile.params.getOrDefault("webdav_user", ""));
+        swWebdavInsecureTls.setChecked("true".equalsIgnoreCase(
+                profile.params.getOrDefault("webdav_insecure_tls", "false")));
 
         // 敏感凭据与默认脚本后台加载
         final var profileId = profile.id;
@@ -339,6 +343,9 @@ public class ServiceConfigFragment extends Fragment {
                 } else {
                     // 连接失败：附带具体原因（如 SMB 共享文件夹不存在/无权限），帮助用户定位配置问题
                     var hint = smbErrorLocalized(err);
+                    if (hint.isEmpty()) {
+                        hint = tlsErrorLocalized(err);
+                    }
                     Toast.makeText(getActivity(),
                             getString(R.string.toast_profile_test_failed) + (hint.isEmpty() ? "" : "\n" + hint),
                             Toast.LENGTH_LONG).show();
@@ -431,6 +438,23 @@ public class ServiceConfigFragment extends Fragment {
         }
     }
 
+    /**
+     * 自签证书错误 → 本地化提示。
+     *
+     * <p>内网 NAS（飞牛 / 群晖）的 WebDAV 多为自签证书，系统默认不信任，
+     * 报错是 {@code CertPathValidatorException: Trust anchor for certification path not found}——
+     * 对普通用户等于没提示。这里翻成"要么开开关、要么改 http"。
+     */
+    private String tlsErrorLocalized(String err) {
+        if (err == null) return "";
+        var lower = err.toLowerCase();
+        if (!lower.contains("certpathvalidator") && !lower.contains("trust anchor")
+                && !lower.contains("certificate")) {
+            return "";
+        }
+        return getString(R.string.webdav_err_cert_untrusted);
+    }
+
     /** 测试日志只输出非敏感连接参数（服务器/端口/共享/用户名/URL），密码与脚本内容绝不落日志 */
     private static String safeTestParams(Map<String, String> params) {
         if (params == null) return "";
@@ -513,6 +537,7 @@ public class ServiceConfigFragment extends Fragment {
         params.put("smb_user", etSmbUser.getText().toString().trim());
         params.put("webdav_url", etWebdavUrl.getText().toString().trim());
         params.put("webdav_user", etWebdavUser.getText().toString().trim());
+        params.put("webdav_insecure_tls", swWebdavInsecureTls.isChecked() ? "true" : "false");
         return params;
     }
 

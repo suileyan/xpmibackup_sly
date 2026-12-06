@@ -64,6 +64,10 @@
     <string name="toast_profile_name_required">Please enter a profile name.</string>
     <string name="toast_profile_saved">Profile saved and activated.</string>
     <string name="toast_profile_test_failed">Connection failed. Not saved.</string>
+    <string name="webdav_insecure_tls_title">Self-signed certificate</string>
+    <string name="webdav_insecure_tls_desc">LAN NAS WebDAV often uses a self-signed certificate that Android does not trust. Enable to skip certificate chain validation (trusted LAN only).</string>
+    <string name="webdav_insecure_tls_switch">Allow self-signed certificate (skip TLS chain check)</string>
+    <string name="webdav_err_cert_untrusted">HTTPS certificate is not trusted (self-signed NAS): turn on "Allow self-signed certificate" above, or switch the URL to http</string>
     <string name="smb_err_share_not_found">Share folder not found or wrong name. Check the "Share folder" field (e.g. public)</string>
     <string name="smb_err_share_no_permission">Share folder exists but access is denied. Make sure your account has read access</string>
     <string name="smb_err_rejected">SMB server rejected the request. Check the server configuration</string>

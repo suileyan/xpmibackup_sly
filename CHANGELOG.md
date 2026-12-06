@@ -2,6 +2,17 @@
 
 本文件记录各版本的主要变更；完整 commit 级明细见 [GitHub Releases](https://github.com/suileyan/xpmibackup_sly/releases)。
 
+## v1.2.2（2026-12-07）· WebDAV 自签证书开关补齐
+
+1.2.1 只修了 WebDAV 传输失败，但真机日志里暴露了另一个更前置的问题：**内网 NAS 的 HTTPS 证书不被信任时，用户在 App 里根本无法自救**。
+
+### WebDAV 自签证书（修复）
+
+- 代码里一直有「信任自签证书」的实现（`WebdavFileHelp` 的 insecure client），但开关 `webdav_insecure_tls` **没有任何界面入口**，只能手动改 `config.ini`。现在 WebDAV 面板新增开关「允许自签证书（不校验 HTTPS 证书链）」，随方案保存
+- 证书校验失败（`CertPathValidatorException: Trust anchor ... not found`）不再只显示原始英文异常，改为提示「HTTPS 证书不被信任（NAS 自签证书）：可打开上方「允许自签证书」，或把地址改成 http」
+
+实测背景：飞牛 OS 的 WebDAV 默认 HTTP `5005` / HTTPS `5006`，用 5006 时必踩这个坑，表现为备份一开始就弹「连接异常」（宿主的连接阶段失败提示，区别于传输中途的「备份失败」）
+
 ## v1.2.1（2026-12-06）· 修复 WebDAV 备份中断；PC 端产出三平台二进制
 
 修一个真机反馈的 WebDAV 备份中断，同时补上 NAS 用户一直缺的 Linux 二进制。
