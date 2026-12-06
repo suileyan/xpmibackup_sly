@@ -25,7 +25,11 @@
 本项目是 [XPoser\_MiBackup](https://github.com/zgcwkjOpenProject/XPoser_MiBackup) 的延伸版本，在原版 SMB / WebDAV / 自定义脚本三通道基础上，新增多账号管理、凭据加密存储（AES-256-GCM）、云盘 Provider、OAuth2 / 会话自动刷新、备份至 PC 等能力。
 
 - 源码：https://github.com/suileyan/xpmibackup_sly
-- 下载（签名 APK + 电脑端 mibackpc，两者文件名都带版本号，如 `miback_sly-1.2.0.apk` / `mibackpc-1.2.0.exe`）：https://github.com/suileyan/xpmibackup_sly/releases
+- 下载（签名 APK + 电脑端 mibackpc，文件名均带版本号）：https://github.com/suileyan/xpmibackup_sly/releases
+  - `miback_sly-<ver>.apk` —— 模块本体
+  - `mibackpc-<ver>-windows-amd64.exe` —— Windows
+  - `mibackpc-<ver>-linux-amd64` —— 飞牛 OS / 群晖 / OpenWrt / 普通 Linux
+  - `mibackpc-<ver>-linux-arm64` —— ARM 款 NAS、树莓派
 - 国内备用（蓝奏云，提取码 `33ht`）：https://suileyan.lanzouu.com/b01euol7ti —— 应用内「下载 APK」也指向这里
 - 各版本变更见 [CHANGELOG.md](CHANGELOG.md)
 

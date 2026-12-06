@@ -40,6 +40,13 @@ jobs:
 
   pc-exe:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: windows, goarch: amd64, out: mibackpc-windows-amd64.exe }
+          - { goos: linux,   goarch: amd64, out: mibackpc-linux-amd64 }
+          - { goos: linux,   goarch: arm64, out: mibackpc-linux-arm64 }
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -49,10 +56,10 @@ jobs:
         with:
           go-version: '1.22'
 
-      # 发布前先过质量门：格式/静态检查/单测全绿才允许产出 exe
-      # （磁盘预检 diskspace_*.go 是分平台 build tag，Windows 目标下只会编译 _windows.go，
-      #   而 go vet/test 会在本机 GOOS 上额外覆盖 unix 那份）
+      # 发布前先过质量门：格式/静态检查/单测全绿才允许产出二进制。
+      # 三个目标代码一致，只在一个 leg 上跑，省两次重复执行。
       - name: Verify Go code (gofmt / vet / test)
+        if: matrix.goos == 'windows'
         run: |
           cd pc
           UNFORMATTED="$(gofmt -l .)"
@@ -62,18 +69,21 @@ jobs:
           go vet ./...
           go test ./... -count=1
 
-      - name: Build mibackpc.exe
+      # 三个平台都出：NAS（飞牛 / 群晖 / OpenWrt）是 Linux，只有 Windows exe 等于没法用；
+      # arm64 覆盖 ARM 款 NAS 与树莓派一类设备。
+      - name: Build binary
         run: |
           cd pc
           mkdir -p dist
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/mibackpc.exe .
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
+            go build -trimpath -ldflags "-s -w" -o dist/${{ matrix.out }} .
           ls -la dist/
 
-      - name: Upload PC exe artifact
+      - name: Upload PC binary artifact
         uses: actions/upload-artifact@v7
         with:
-          name: mibackpc-exe
-          path: pc/dist/mibackpc.exe
+          name: ${{ matrix.out }}
+          path: pc/dist/${{ matrix.out }}
           if-no-files-found: error
 
   build:
@@ -192,19 +202,27 @@ jobs:
           fi
           ls -la
 
-      - name: Download PC exe artifact
+      - name: Download PC binary artifacts
         uses: actions/download-artifact@v7
         with:
-          name: mibackpc-exe
+          pattern: mibackpc-*
           path: pc/dist
+          merge-multiple: true
 
-      # 与 APK 命名对齐：发布页上两个产物都带版本号，用户下载后不必猜自己是哪一版
-      - name: Rename PC exe to include version
+      # 与 APK 命名对齐：发布页上所有产物都带版本号，用户下载后不必猜自己是哪一版。
+      # 源文件名形如 mibackpc-linux-arm64，重命名后 mibackpc-1.2.1-linux-arm64。
+      - name: Rename PC binaries to include version
         run: |
           cd pc/dist
           VERSION="${{ steps.apkname.outputs.base }}"
           VERSION="${VERSION#miback_sly-}"
-          mv mibackpc.exe "mibackpc-${VERSION}.exe"
+          for f in mibackpc-*; do
+            BIN="${f#mibackpc-}"
+            case "$f" in
+              mibackpc-[0-9]* ) ;;              # 已带版本号（mibackpc-1.2.1-...）→ 跳过
+              *) mv "$f" "mibackpc-${VERSION}-${BIN}" ;;
+            esac
+          done
           ls -la
 
       - name: Upload artifact
@@ -239,7 +257,7 @@ jobs:
         with:
           files: |
             src/app/build/outputs/apk/release/*.apk
-            pc/dist/mibackpc-*.exe
+            pc/dist/mibackpc-*
           # tag 含 "-"（如 v0.9.0-beta.1）→ pre-release；正式版（vX.Y.Z）→ 普通 Release
           prerelease: ${{ contains(github.ref_name, '-') }}
           # body_path 的正文会被 API 前置到自动生成的 commit 列表之前
