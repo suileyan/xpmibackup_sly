@@ -44,6 +44,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -176,6 +177,9 @@ type liveTracker struct {
 	sessionFiles int
 	speedWin     *speedWindow // 滚动 3s 字节窗口
 }
+
+// tmpSeq 给 WebDAV PUT 的临时文件生成唯一后缀（并发写同一路径时不再互相截断）
+var tmpSeq uint64
 
 var live = newLiveTracker()
 
@@ -577,8 +581,10 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 				return
 			}
 		}
-		// 临时文件 + rename：断连/中途失败不落半截文件（分片重试才不会把坏分片当有效数据）
-		tmp := local + ".mibackpart"
+		// 临时文件 + rename：断连/中途失败不落半截文件（分片重试才不会把坏分片当有效数据）。
+		// 临时名必须唯一：固定名 "<file>.mibackpart" 在同路径并发写（重试与首次请求重叠、
+		// 或客户端重复 PUT）时会互相截断，随后 rename 找不到源文件 → 误报 500 rename failed。
+		tmp := fmt.Sprintf("%s.mibackpart.%d.%d", local, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
 		f, err := os.Create(tmp)
 		if err != nil {
 			http.Error(w, "403 Forbidden", http.StatusForbidden)

@@ -388,22 +388,99 @@ public class WebdavFileHelp {
         var remotePath = (remoteDir != null && !remoteDir.isEmpty() ? remoteDir + "/" : "") + localFile.getName();
         LogHelp.i(TAG, "WebDAV backup upload start: " + remotePath + " size=" + fileSize);
 
-        // try-with-resources保证异常时fis被关闭，避免文件句柄泄漏
-        try (var fis = new FileInputStream(localFile)) {
+        // 第一次尝试：网络层异常（断网 / Wi-Fi 抖动 / 切到蜂窝后连不上内网）折算成 -1，留一次补救机会
+        var code = -1;
+        String netHint = null;
+        try {
+            code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+        } catch (Exception e) {
+            netHint = networkHint(e);
+            LogHelp.w(TAG, "WebDAV upload 异常: " + e.getMessage()
+                    + (netHint == null ? "" : " | " + netHint) + " path=" + remotePath);
+        }
+
+        if (code < 0) {
+            // 纯网络失败：不删远端（够不着），直接再试一次
+            LogHelp.w(TAG, "WebDAV upload 网络失败，重试一次: " + remotePath);
+            try {
+                code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+            } catch (Exception e) {
+                var again = networkHint(e);
+                if (again != null) netHint = again;
+                throw new java.io.IOException("WebDAV upload failed: " + e.getMessage()
+                        + (netHint == null ? "" : "（" + netHint + "）"), e);
+            }
+        } else if (code >= 500 || code == 409 || code == 405) {
+            // 5xx/409/405 在 NAS 上极常见：同名文件已存在（上次中断的残留分片）时，
+            // 飞牛等实现不返回 4xx 而是直接 500；也有服务端瞬时错误。先删远端同名文件再重传一次。
+            LogHelp.w(TAG, "WebDAV backup upload failed http=" + code + "，删除远端同名文件后重试一次: " + remotePath);
+            try {
+                deleteFile(remotePath);
+            } catch (Exception ignored) {
+            }
+            code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+        }
+
+        if (code < 200 || code >= 300) {
+            if (cb != null) cb.onFinish(taskId, -1, "HTTP " + code);
+            // 507 = 存储不足、403 = 无权限、401 = 凭据失效……一律上抛，禁止当成功
+            throw new java.io.IOException("WebDAV upload failed: HTTP " + code + " path=" + remotePath);
+        }
+        if (cb != null) cb.onFinish(taskId, 0, "success");
+    }
+
+    /**
+     * 从 OkHttp 的连接失败信息里判断「手机和目标不在同一网段」。
+     *
+     * <p>典型报文：{@code failed to connect to /192.168.31.12 (port 8321) from /10.90.66.195 (port 46886) after 10000ms}
+     * ——目标在 192.168.31.x、手机却在 10.90.66.x（移动数据常见的 CGNAT 段），
+     * 说明 Wi-Fi 断了或"Wi-Fi 已连接但无法上网"时系统把流量切到了蜂窝。
+     * 把这句话直接写进异常，用户不用翻日志也知道该检查什么。
+     */
+    private static String networkHint(Exception e) {
+        var msg = e.getMessage() == null ? "" : e.getMessage();
+        var m = java.util.regex.Pattern
+                .compile("failed to connect to /([0-9.]+).*?from /([0-9.]+)")
+                .matcher(msg);
+        if (!m.find()) {
+            return null;
+        }
+        var dst = m.group(1);
+        var src = m.group(2);
+        if (!isPrivateIpv4(src) || !isPrivateIpv4(dst)) {
+            return null;
+        }
+        if (subnet24(src).equals(subnet24(dst))) {
+            return null;
+        }
+        return "手机当前地址 " + src + " 与目标 " + dst + " 不在同一网段，"
+                + "请确认手机连的是目标所在的 Wi-Fi（当前可能已切到移动数据）";
+    }
+
+    private static boolean isPrivateIpv4(String ip) {
+        return ip.startsWith("10.") || ip.startsWith("192.168.")
+                || ip.matches("172\\.(1[6-9]|2[0-9]|3[01])\\..*");
+    }
+
+    private static String subnet24(String ip) {
+        var parts = ip.split("\\.");
+        return parts.length == 4 ? parts[0] + "." + parts[1] + "." + parts[2] : ip;
+    }
+
+    /** 单次 PUT（自带输入流），返回 HTTP 码；调用方负责重试策略 */
+    private static int putOnce(String localPath, long fileSize, ProgressCallback cb,
+                               String taskId, String remotePath) throws java.io.IOException {
+        // try-with-resources 保证异常时 fis 被关闭，避免文件句柄泄漏
+        try (var fis = new FileInputStream(localPath)) {
             var progressBody = new ProgressRequestBody(fis, fileSize, cb, taskId);
             var request = newRequest(remoteUrl(remotePath)).put(progressBody).build();
             try (var resp = getClient().newCall(request).execute()) {
                 var code = resp.code();
-                // 必须消费response body，否则OkHttp关闭连接时会抛出EIO异常
+                // 必须消费 response body，否则 OkHttp 关闭连接时会抛出 EIO 异常
                 if (resp.body() != null) resp.body().string();
                 LogHelp.i(TAG, "WebDAV backup upload " + (code >= 200 && code < 300 ? "done" : "failed http=" + code)
                         + ": " + remotePath + " size=" + fileSize);
-                if (code < 200 || code >= 300) {
-                    if (cb != null) cb.onFinish(taskId, -1, "HTTP " + code);
-                    // 507 = 存储不足、403 = 无权限、401 = 凭据失效……一律上抛，禁止当成功
-                    throw new java.io.IOException("WebDAV upload failed: HTTP " + code + " path=" + remotePath);
-                }
-                if (cb != null) cb.onFinish(taskId, 0, "success");
+                return code;
             }
         }
     }
