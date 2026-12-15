@@ -52,11 +52,12 @@ import (
 // ---------- 配置持久化 ----------
 
 type Config struct {
-	Root string   `json:"root"` // 备份文件落地目录
-	Port int      `json:"port"`
-	User string   `json:"user"`
-	Pass string   `json:"pass"`
-	Pair []string `json:"paired"` // 已配对过的手机设备名（展示用，最新在后，最多保留 8 台）
+	AutoMerge bool     `json:"autoMerge"`
+	Root      string   `json:"root"` // 备份文件落地目录
+	Port      int      `json:"port"`
+	User      string   `json:"user"`
+	Pass      string   `json:"pass"`
+	Pair      []string `json:"paired"` // 已配对过的手机设备名（展示用，最新在后，最多保留 8 台）
 
 	// mu 保护 User/Pass/Root/Pair 的并发读写（MED-19/MED-21）：
 	// /api/cred 写 User/Pass 时 davAuth 会并发读，弹窗协程、启动路径也可能同时 save()
@@ -137,9 +138,14 @@ func (c *Config) save() {
 }
 
 // saveLocked 调用方须已持有 c.mu
-func (c *Config) saveLocked() {
+func (c *Config) mergeEnabled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.AutoMerge
+}
+func (c *Config) saveLocked() error {
 	b, _ := json.MarshalIndent(c, "", "  ")
-	_ = os.WriteFile(configPath(), b, 0600)
+	return os.WriteFile(configPath(), b, 0600)
 }
 
 // recordPairedDevice 记录已配对手机（去重，最多 8 台，供控制页展示）
@@ -625,6 +631,9 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			return
 		}
 		live.finishPUT(connKey, true)
+		if strings.HasSuffix(local, inspectSuffix) && c.mergeEnabled() {
+			autoMerge(local)
+		}
 		logf("PUT  OK   %s  %s  %s", rel, human(n), speedOf(n, time.Since(start)))
 		w.WriteHeader(http.StatusCreated)
 
@@ -1317,6 +1326,27 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 	}
 
 	switch {
+	case r.URL.Path == "/api/merge":
+		mergeHandler(w, r)
+	case r.URL.Path == "/api/merge/auto" && r.Method == "POST":
+		var req struct{ Enabled *bool }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req) != nil || req.Enabled == nil {
+			http.Error(w, "开关参数无效", 400)
+			return
+		}
+		c.mu.Lock()
+		prev := c.AutoMerge
+		c.AutoMerge = *req.Enabled
+		err := c.saveLocked()
+		if err != nil {
+			c.AutoMerge = prev
+		}
+		c.mu.Unlock()
+		if err != nil {
+			http.Error(w, "配置保存失败", 500)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/api/state" && r.Method == "GET":
 		pairStore.mu.Lock()
 		pending := pairView(pairStore.current)
@@ -1326,7 +1356,7 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		user, pass := c.cred()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"root":             davRoot(),
+			"root": davRoot(), "autoMerge": c.mergeEnabled(),
 			"port":             c.Port,
 			"user":             user,
 			"pass":             pass,
@@ -1767,6 +1797,10 @@ const indexHTML = `<!DOCTYPE html>
  <div class="card">
   <h2>备份完整性检查</h2>
   <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
+  <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
+  <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。</p>
+  <div id="mergeState" style="overflow-wrap:anywhere" role="status"></div>
+  <progress id="mergeProgress" hidden></progress>
   <button onclick="inspectHistory(this)">检查备份</button>
   <div id="reports" style="overflow-wrap:anywhere"></div>
  </div>
@@ -1781,6 +1815,27 @@ const esc = s => (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;");
 // 控制面写操作必须带自定义头：浏览器会先发 CORS 预检，而本服务不返回 ACAO 头，
 // 跨站页面因此无法构造（防 CSRF，HIGH-08）
 const APIH = {"X-Mibackpc":"1"};
+async function postAction(path,body){
+  const res=await fetch(path,{method:'POST',headers:APIH,body:JSON.stringify(body)});
+  if(!res.ok)throw Error(await res.text());
+  return res;
+}
+async function toggleMerge(box){
+  box.disabled=true;
+  try {await postAction('/api/merge/auto',{enabled:box.checked})}
+  catch(e){box.checked=!box.checked;toast(e.message)}finally{box.disabled=false}
+}
+async function mergeStatus(){
+  const label=document.getElementById('mergeState'), bar=document.getElementById('mergeProgress');
+  try {
+    const {queued,current,last}=await (await fetch('/api/merge',{cache:'no-store'})).json();
+    bar.hidden=!current;bar.max=current?.total||1;bar.value=current?.done||0;
+    label.textContent=[current?'合并中 '+current.path+' '+fmtBytes(current.done)+' / '+fmtBytes(current.total):'合并空闲',
+      '排队 '+queued,last?last.status+' '+last.output+' '+last.error:''].filter(Boolean).join(' · ');
+  }catch(e){label.textContent='暂时无法读取合并进度';bar.hidden=true}
+  setTimeout(mergeStatus,2000);
+}
+mergeStatus();
 async function inspectHistory(button){
   const area=document.getElementById('reports'); button.disabled=true; area.textContent='检查中…';
   try {
@@ -1794,6 +1849,11 @@ async function inspectHistory(button){
       const info=document.createElement('div');info.className='hint';
       info.textContent='分片 '+row.parts+' · 清单 '+row.manifests+' · 描述文件 '+(row.descriptor?'有':'无')+' · end '+(row.end?'有':'无');card.append(info);
       for(const issue of row.issues||[]){const item=document.createElement('div');item.textContent=issue;card.append(item)}
+      for(const name of row.mergeable||[]){
+        const btn=document.createElement('button');btn.textContent='合并 '+name;
+        btn.onclick=async()=>{try{await postAction('/api/merge',{dir:row.dir,name});toast('已加入合并队列')}catch(e){toast(e.message)}};
+        card.append(btn);
+      }
       area.append(card);
     }
   } catch(e){area.textContent='检查失败 '+e.message} finally {button.disabled=false}
@@ -1805,6 +1865,7 @@ async function copy(text){ try{ await navigator.clipboard.writeText(text); toast
   catch(e){ toast(text); } }
 async function refresh(){
   const st = await (await fetch("/api/state")).json();
+  const box=document.getElementById('autoMerge');if(!box.disabled)box.checked=st.autoMerge;
   // 输入框获焦时跳过更新，避免轮询覆盖用户正在编辑的值
   if (document.activeElement !== document.getElementById("root"))
     document.getElementById("root").value = st.root || "";
