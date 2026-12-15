@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,7 +31,8 @@ type retryCounter struct {
 }
 type transferRecord struct {
 	transferStats
-	Recent  []retryCounter `json:"recent,omitempty"`
+	Recent  []retryCounter    `json:"recent,omitempty"`
+	Seen    map[string][]byte `json:"seen,omitempty"`
 	changes int
 	timer   *time.Timer
 }
@@ -39,6 +41,9 @@ type transferStore struct {
 	mu      sync.Mutex
 	dir     string
 	pending map[string]*transferRecord
+	// 保留最近一次更新的会话，重启后连续探测旧分片只需读盘一次。
+	lastPath string
+	last     *transferRecord
 }
 
 var transfers = &transferStore{dir: filepath.Dir(configPath())}
@@ -54,7 +59,7 @@ func (s *transferStore) load(path string) (*transferRecord, error) {
 	if _, err := os.Lstat(path); os.IsNotExist(err) {
 		return nil, nil
 	}
-	b, err := readInspectMetadata(path, 64<<10)
+	b, err := readInspectMetadata(path, 4<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -85,14 +90,14 @@ func (s *transferStore) put(root, local string, r *http.Request, failure string)
 	if retries == 0 && failure == "" && name != "end" {
 		return
 	}
-	s.update(root, local, true, func(rec *transferRecord) {
+	s.update(root, local, true, func(rec *transferRecord) bool {
 		if failure != "" {
 			rec.Failures++
 			rec.FailedFile = name
 			rec.Reason = failure
 		}
 		if retries == 0 {
-			return
+			return true
 		}
 		// 同一 PUT 只累计最高重试序号。保留最近 32 笔，覆盖并发及重启后的迟到请求。
 		for i := range rec.Recent {
@@ -102,7 +107,7 @@ func (s *transferStore) put(root, local string, r *http.Request, failure string)
 					rec.Retries += retries - item.Count
 					item.Count = retries
 				}
-				return
+				return true
 			}
 		}
 		rec.Retries += retries
@@ -110,23 +115,55 @@ func (s *transferStore) put(root, local string, r *http.Request, failure string)
 			rec.Recent = rec.Recent[len(rec.Recent)-31:]
 		}
 		rec.Recent = append(rec.Recent, retryCounter{id, retries})
+		return true
 	})
 }
+
+// 一个目标分片只计首次命中。每个文件按序号分页，避免稀疏或超大序号耗尽内存。
 func (s *transferStore) reuse(root, local, mode string, n int64) {
-	s.update(root, local, false, func(rec *transferRecord) {
+	name := filepath.Base(local)
+	sep := strings.LastIndex(name, ".part")
+	if sep <= 0 || n <= 0 {
+		return
+	}
+	index, err := strconv.ParseUint(name[sep+5:], 10, 32)
+	if err != nil {
+		return
+	}
+	const pageBits = 1024
+	key := fmt.Sprintf("%x-%d", sha256.Sum256([]byte(name[:sep])), index/pageBits)
+	pos, mask := index%pageBits/8, byte(1<<(index%8))
+	s.update(root, local, false, func(rec *transferRecord) bool {
+		if rec.Seen == nil {
+			rec.Seen = make(map[string][]byte)
+		}
+		page, ok := rec.Seen[key]
+		if !ok {
+			// 每页 JSON 不到 256 字节，保留空间给失败与重试记录。超出后不计新页。
+			if len(rec.Seen) >= 15000 {
+				return false
+			}
+			page = make([]byte, pageBits/8)
+			rec.Seen[key] = page
+		}
+		if len(page) != pageBits/8 || page[pos]&mask != 0 {
+			return false
+		}
+		page[pos] |= mask
 		if mode == "same" {
 			rec.SameBytes += n
-			return
+			return true
 		}
 		rec.CrossBytes += n
 		if mode == "clone" {
 			rec.CloneBytes += n
 		}
+		return true
 	})
 }
 
 // 每个会话单独落盘。失败、重试和 end 立即写入，复用命中按 64 次或 2 秒批量写入。
-func (s *transferStore) update(root, local string, force bool, change func(*transferRecord)) {
+func (s *transferStore) update(root, local string, force bool, change func(*transferRecord) bool) {
 	rel, err := filepath.Rel(root, filepath.Dir(local))
 	if err != nil || !filepath.IsLocal(rel) {
 		return
@@ -134,15 +171,21 @@ func (s *transferStore) update(root, local string, force bool, change func(*tran
 	path := s.path(root, rel)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, err := s.load(path)
-	if err != nil {
-		logf("读取会话统计失败 %v", err)
+	rec := s.last
+	if path != s.lastPath || rec == nil {
+		rec, err = s.load(path)
+		if err != nil {
+			logf("读取会话统计失败 %v", err)
+			return
+		}
+		if rec == nil {
+			rec = new(transferRecord)
+		}
+		s.lastPath, s.last = path, rec
+	}
+	if !change(rec) {
 		return
 	}
-	if rec == nil {
-		rec = new(transferRecord)
-	}
-	change(rec)
 	rec.changes++
 	if force || rec.changes >= 64 {
 		s.flush(path, rec)
@@ -153,19 +196,23 @@ func (s *transferStore) update(root, local string, force bool, change func(*tran
 			s.pending = make(map[string]*transferRecord)
 		}
 		s.pending[path] = rec
-		rec.timer = time.AfterFunc(2*time.Second, func() {
+		var timer *time.Timer
+		timer = time.AfterFunc(2*time.Second, func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			if s.pending[path] == rec {
+			if s.pending[path] == rec && rec.timer == timer {
 				s.flush(path, rec)
 			}
 		})
+		rec.timer = timer
 	}
 }
 func (s *transferStore) flush(path string, rec *transferRecord) {
 	if rec.timer != nil {
 		rec.timer.Stop()
+		rec.timer = nil
 	}
+	rec.changes = 0
 	delete(s.pending, path)
 	if err := writeTransferRecord(path, rec); err != nil {
 		logf("保存会话统计失败 %v", err)

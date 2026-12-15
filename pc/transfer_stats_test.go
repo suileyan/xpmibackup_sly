@@ -73,6 +73,12 @@ func TestTransferStatsDAV(t *testing.T) {
 	}
 	request("PUT", "retry.bak", "abc", "xyz", "1", 500)
 	transfers = &transferStore{dir: config}
+	request("HEAD", part, "", "abc", "", 200)
+	const other = "应用.bak.part00001"
+	request("PUT", other, "abc", "abc", "", 201)
+	for i := 0; i < 10; i++ {
+		request("HEAD", other, "", "abc", "", 200)
+	}
 	for _, n := range []string{"3", "2", "3", "4"} {
 		request("PUT", "retry.bak", "abc", "abc", n, 201)
 	}
@@ -112,9 +118,45 @@ func TestTransferStatsConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	s.put(root, filepath.Join(root, "history", "end"), httptest.NewRequest("PUT", "/", nil), "")
 	saved := &transferStore{dir: s.dir}
 	stats, err := saved.snapshot(root, "history")
-	if err != nil || stats == nil || stats.CrossBytes != 640 || stats.CloneBytes != 640 {
+	if err != nil || stats == nil || stats.CrossBytes != 5 || stats.CloneBytes != 5 {
+		t.Fatal(stats, err)
+	}
+}
+
+func TestTransferStatsLargeReplay(t *testing.T) {
+	root := t.TempDir()
+	s := &transferStore{dir: t.TempDir()}
+	const parts = 44800
+	const size = 16 << 20
+	local := func(i int) string { return filepath.Join(root, "session", fmt.Sprintf("大文件.bak.part%05d", i)) }
+	for i := 0; i < parts; i++ {
+		s.reuse(root, local(i), "same", size)
+	}
+	s.put(root, filepath.Join(root, "session", "end"), httptest.NewRequest("PUT", "/", nil), "")
+	info, err := os.Stat(s.path(root, "session"))
+	if err != nil || info.Size() > 16<<10 {
+		t.Fatal(info, err)
+	}
+	t.Logf("%d parts, %d bytes on disk", parts, info.Size())
+	// 重启后倒序完整重放。重复请求不重写统计、不新建定时器。
+	restarted := &transferStore{dir: s.dir}
+	for i := parts - 1; i >= 0; i-- {
+		restarted.reuse(root, local(i), "same", size)
+	}
+	restarted.mu.Lock()
+	if restarted.last == nil || restarted.last.changes != 0 || restarted.last.timer != nil || len(restarted.pending) != 0 || restarted.last.SameBytes != int64(parts)*size {
+		restarted.mu.Unlock()
+		t.Fatal("replayed HEAD changed counters or scheduled a write")
+	}
+	restarted.mu.Unlock()
+	restarted.reuse(root, filepath.Join(root, "session", "另一项.bak.part00000"), "copy", 11)
+	restarted.reuse(root, filepath.Join(root, "session", "另一项.bak.part00000"), "same", 11)
+	restarted.put(root, filepath.Join(root, "session", "end"), httptest.NewRequest("PUT", "/", nil), "")
+	stats, err := s.snapshot(root, "session")
+	if err != nil || stats == nil || stats.SameBytes != int64(parts)*size || stats.CrossBytes != 11 || stats.CloneBytes != 0 {
 		t.Fatal(stats, err)
 	}
 }
