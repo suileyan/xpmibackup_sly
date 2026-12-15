@@ -581,6 +581,9 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		finishSession := beginSessionPUT(local)
+		uploadOK := false
+		defer func() { finishSession(uploadOK) }()
 		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 			logf("PUT  FAIL mkdir %s (%v)", rel, err)
 			http.Error(w, "409 Conflict", http.StatusConflict)
@@ -630,6 +633,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			http.Error(w, "500 rename failed", http.StatusInternalServerError)
 			return
 		}
+		uploadOK = true
 		live.finishPUT(connKey, true)
 		if strings.HasSuffix(local, inspectSuffix) && c.mergeEnabled() {
 			autoMerge(local)
@@ -1326,6 +1330,10 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 	}
 
 	switch {
+	case r.URL.Path == "/api/sessions" && r.Method == "GET":
+		sessionsHandler(w, r)
+	case r.URL.Path == "/api/sessions/cleanup":
+		sessionCleanupHandler(w, r)
 	case r.URL.Path == "/api/merge":
 		mergeHandler(w, r)
 	case r.URL.Path == "/api/merge/auto" && r.Method == "POST":
