@@ -160,3 +160,16 @@ func TestTransferStatsLargeReplay(t *testing.T) {
 		t.Fatal(stats, err)
 	}
 }
+
+func TestTransferStatsMove(t *testing.T) {
+	root := t.TempDir()
+	s := &transferStore{dir: t.TempDir()}
+	local := filepath.Join(root, "session", "app.bak.part00000")
+	s.reuse(root, local, "move", 11)
+	s.reuse(root, local, "move", 11)
+	s.put(root, filepath.Join(root, "session", "end"), httptest.NewRequest("PUT", "/", nil), "")
+	stats, err := (&transferStore{dir: s.dir}).snapshot(root, "session")
+	if err != nil || stats == nil || stats.CrossBytes != 11 || stats.CloneBytes != 0 || stats.SameBytes != 0 {
+		t.Fatal(stats, err)
+	}
+}

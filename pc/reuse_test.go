@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -147,5 +149,234 @@ func TestReuseConcurrentPublication(t *testing.T) {
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
 		t.Fatalf("temporary files remain %v %v", files, err)
+	}
+}
+
+func injectReuseFreeSpace(t *testing.T, free uint64) {
+	t.Helper()
+	previous := reuseFreeSpace
+	reuseFreeSpace = func(string) (uint64, error) { return free, nil }
+	t.Cleanup(func() { reuseFreeSpace = previous })
+}
+
+func reuseTempFiles(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var temps []string
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".mibackpart.") {
+			temps = append(temps, e.Name())
+		}
+	}
+	return temps
+}
+
+func TestReuseLowSpaceMovesVerifiedPart(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	data := []byte("move-verified-part")
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	injectReuseFreeSpace(t, 0)
+	fallback := func(*os.File, string, int64) *os.File { return nil }
+	if mode := copyMatchingPart(src, dst, int64(len(data)), digest, fallback); mode != "move" {
+		t.Fatalf("mode %q", mode)
+	}
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Equal(b, data) {
+		t.Fatal("destination", err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Fatal("source was not removed", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseHighSpaceCopiesAndKeepsSource(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	data := []byte("copy-verified-part")
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	injectReuseFreeSpace(t, 1<<40)
+	fallback := func(*os.File, string, int64) *os.File { return nil }
+	if mode := copyMatchingPart(src, dst, int64(len(data)), digest, fallback); mode != "copy" {
+		t.Fatalf("mode %q", mode)
+	}
+	if b, err := os.ReadFile(src); err != nil || !bytes.Equal(b, data) {
+		t.Fatal("source changed", err)
+	}
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Equal(b, data) {
+		t.Fatal("destination", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseMoveRejectsDigestMismatch(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abd")))
+	injectReuseFreeSpace(t, 0)
+	if mode := copyMatchingPart(src, dst, 3, digest, func(*os.File, string, int64) *os.File { return nil }); mode != "" {
+		t.Fatalf("mode %q", mode)
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "abc" {
+		t.Fatal("source changed", err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatal("destination was created", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseMoveDoesNotOverwriteExisting(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	injectReuseFreeSpace(t, 0)
+	if mode := copyMatchingPart(src, dst, 3, digest, func(*os.File, string, int64) *os.File { return nil }); mode != "" {
+		t.Fatalf("mode %q", mode)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "existing" {
+		t.Fatal("destination overwritten", err)
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "abc" {
+		t.Fatal("source removed", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseConcurrentMoveSingleWinner(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	data := bytes.Repeat([]byte("move-contention"), 4096)
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	injectReuseFreeSpace(t, 0)
+	fallback := func(*os.File, string, int64) *os.File { return nil }
+	const workers = 6
+	results := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			results <- copyMatchingPart(src, dst, int64(len(data)), digest, fallback)
+		}()
+	}
+	winners := 0
+	for i := 0; i < workers; i++ {
+		switch mode := <-results; mode {
+		case "move":
+			winners++
+		case "":
+		default:
+			t.Fatalf("unexpected mode %q", mode)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("%d move winners", winners)
+	}
+	if b, err := os.ReadFile(dst); err != nil || !bytes.Equal(b, data) {
+		t.Fatal("destination", err)
+	}
+	if _, err := os.Lstat(src); !os.IsNotExist(err) {
+		t.Fatal("source was not removed", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseMoveRollsBackWhenSourceRemovalFails(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("依赖 Windows 打开句柄阻止删除源的语义")
+	}
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	hold, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	injectReuseFreeSpace(t, 0)
+	if mode := copyMatchingPart(src, dst, 3, digest, func(*os.File, string, int64) *os.File { return nil }); mode != "" {
+		t.Fatalf("mode %q", mode)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatal("destination was not rolled back", err)
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "abc" {
+		t.Fatal("source changed", err)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+}
+
+func TestReuseMoveSkipsActiveSource(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "20261210_123456")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "应用.bak.part00000")
+	dst := filepath.Join(root, "20261215_100000", "应用.bak.part00000")
+	if err := os.Mkdir(filepath.Dir(dst), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sessionTrack.Lock()
+	sessionTrack.byDir[filepath.Clean(dir)] = &sessionActivity{ActiveUploads: 1}
+	sessionTrack.Unlock()
+	t.Cleanup(func() {
+		sessionTrack.Lock()
+		delete(sessionTrack.byDir, filepath.Clean(dir))
+		sessionTrack.Unlock()
+	})
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	injectReuseFreeSpace(t, 0)
+	if mode := copyMatchingPart(src, dst, 3, digest, func(*os.File, string, int64) *os.File { return nil }); mode != "" {
+		t.Fatalf("active source migrated with mode %q", mode)
+	}
+	if b, err := os.ReadFile(src); err != nil || string(b) != "abc" {
+		t.Fatal("active source changed", err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatal("destination was created", err)
+	}
+	if temps := reuseTempFiles(t, filepath.Dir(dst)); len(temps) != 0 {
+		t.Fatal("temporary files remain", temps)
+	}
+	if temps := reuseTempFiles(t, dir); len(temps) != 0 {
+		t.Fatal("temporary files remain in source", temps)
 	}
 }

@@ -10,10 +10,56 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
-// 只尝试同一备份根下最近三个未完成的旧会话。旧文件永不移动或原地修改。
+// 克隆失败时查询目标卷剩余空间，测试可替换注入。
+var reuseFreeSpace = freeSpaceAt
+
+// 同一源分片串行复用，避免并发打开源文件导致 Windows 无法移除源路径。
+var reuseLocks = struct {
+	sync.Mutex
+	bySrc map[string]*reuseLock
+}{bySrc: make(map[string]*reuseLock)}
+
+type reuseLock struct {
+	sync.Mutex
+	refs int
+}
+
+func lockReuseSource(src string) func() {
+	key := filepath.Clean(src)
+	reuseLocks.Lock()
+	l := reuseLocks.bySrc[key]
+	if l == nil {
+		l = &reuseLock{}
+		reuseLocks.bySrc[key] = l
+	}
+	l.refs++
+	reuseLocks.Unlock()
+	l.Lock()
+	return func() {
+		l.Unlock()
+		reuseLocks.Lock()
+		l.refs--
+		if l.refs == 0 {
+			delete(reuseLocks.bySrc, key)
+		}
+		reuseLocks.Unlock()
+	}
+}
+
+// 正在接收数据的会话目录不允许迁走分片。
+func reuseSourceActive(dir string) bool {
+	dir = filepath.Clean(dir)
+	sessionTrack.Lock()
+	defer sessionTrack.Unlock()
+	a := sessionTrack.byDir[dir]
+	return a != nil && a.ActiveUploads > 0
+}
+
+// 只尝试同一备份根下最近三个未完成的旧会话。正常复用只读旧分片，低空间迁移会移除已迁移源文件。
 func earlierSessions(local string) []string {
 	dir := filepath.Dir(local)
 	stamp := filepath.Base(dir)
@@ -90,9 +136,11 @@ func serveReuse(w http.ResponseWriter, r *http.Request, rel string) {
 	w.WriteHeader(404)
 }
 
-// clone 成功时返回独立的临时文件，失败时只清理自己创建的文件。
-// 不允许用源文件的硬链接替代，任一会话的写入都不能修改另一份备份。
+// 克隆时返回独立的临时文件；克隆失败且空间充足时独立复制，
+// 空间不足时改走低空间迁移。任一路径成功后目标都与源文件互不共享可写数据。
 func copyMatchingPart(src, dst string, size int64, digest string, clone func(*os.File, string, int64) *os.File) string {
+	unlock := lockReuseSource(src)
+	defer unlock()
 	st, err := os.Lstat(src)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != size {
 		return ""
@@ -102,7 +150,8 @@ func copyMatchingPart(src, dst string, size int64, digest string, clone func(*os
 		return ""
 	}
 	defer f.Close()
-	if opened, err := f.Stat(); err != nil || !os.SameFile(st, opened) || opened.Size() != size {
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(st, opened) || opened.Size() != size {
 		return ""
 	}
 	tmp := fmt.Sprintf("%s.mibackpart.%d.%d", dst, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
@@ -115,10 +164,16 @@ func copyMatchingPart(src, dst string, size int64, digest string, clone func(*os
 		// 直接校验克隆结果，旧会话并发更新也不会影响摘要。
 		n, err = io.Copy(h, io.NewSectionReader(out, 0, size+1))
 	} else {
-		mode = "copy"
-		if free, e := freeSpaceAt(filepath.Dir(dst)); e == nil && uint64(size) > free {
-			return ""
+		free, freeErr := reuseFreeSpace(filepath.Dir(dst))
+		reserve := min(max(size/100, 64<<20), 1<<30)
+		need := uint64(size) + uint64(reserve)
+		if freeErr == nil && free < need {
+			if reuseSourceActive(filepath.Dir(src)) {
+				return ""
+			}
+			return moveMatchingPart(src, dst, size, digest, f, opened)
 		}
+		mode = "copy"
 		out, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 		if err != nil {
 			return ""
@@ -130,4 +185,39 @@ func copyMatchingPart(src, dst string, size int64, digest string, clone func(*os
 		return ""
 	}
 	return mode
+}
+
+// 低空间时零额外数据占用：校验源摘要后硬链接到目标目录并无覆盖发布，
+// 确认源路径仍指向同一 inode 后才移除源文件。失败时不留下目标或临时文件。
+func moveMatchingPart(src, dst string, size int64, digest string, f *os.File, opened os.FileInfo) string {
+	h := sha256.New()
+	n, err := io.Copy(h, io.NewSectionReader(f, 0, size+1))
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || n != size || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), digest) {
+		return ""
+	}
+	tmp := fmt.Sprintf("%s.mibackpart.%d.%d", dst, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
+	if err := os.Link(src, tmp); err != nil {
+		return ""
+	}
+	linked, err := os.Lstat(tmp)
+	if err != nil || !os.SameFile(opened, linked) {
+		os.Remove(tmp)
+		return ""
+	}
+	if err := publishMerge(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return ""
+	}
+	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+		os.Remove(dst)
+		return ""
+	}
+	if current, err := os.Lstat(src); err == nil && os.SameFile(opened, current) {
+		if err := os.Remove(src); err != nil {
+			os.Remove(dst)
+			return ""
+		}
+	}
+	return "move"
 }
