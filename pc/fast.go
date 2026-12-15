@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -21,13 +22,22 @@ func servePartWindow(w http.ResponseWriter, r *http.Request, rel string) bool {
 	if err != nil || base == davRoot() {
 		return false
 	}
+	dirs := earlierSessions(base)
 	var presence [width]byte
 	for i := range presence {
 		presence[i] = '0'
 		info, err := os.Lstat(fmt.Sprintf("%s.part%05d", base, start+i))
 		if err == nil && info.Mode().IsRegular() {
 			presence[i] = '1'
-		} else if err != nil && !os.IsNotExist(err) {
+		} else if os.IsNotExist(err) {
+			for _, dir := range dirs {
+				candidate := filepath.Join(dir, fmt.Sprintf("%s.part%05d", filepath.Base(base), start+i))
+				if st, e := os.Lstat(candidate); e == nil && st.Mode().IsRegular() {
+					presence[i] = '2'
+					break
+				}
+			}
+		} else if err != nil {
 			// 无法确认存在性，降级逐片检查。
 			return false
 		}

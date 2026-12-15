@@ -534,6 +534,8 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 
 	start := time.Now()
 	switch r.Method {
+	case "POST":
+		serveReuse(w, r, rel)
 	case "OPTIONS":
 		if servePartWindow(w, r, rel) {
 			return

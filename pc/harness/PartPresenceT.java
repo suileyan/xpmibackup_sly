@@ -23,6 +23,7 @@ public class PartPresenceT {
             if (!cache.needsDigest("old", 0, () -> null)) throw new AssertionError("old client");
             if (!cache.needsDigest("retry", 1, () -> "01" + "0".repeat(254))) throw new AssertionError("reuse");
             if (!cache.needsDigest("fail", 0, () -> { throw new java.io.IOException(); })) throw new AssertionError("fallback");
+            if (cache.state("previous", 0, () -> "2".repeat(256)) != '2') throw new AssertionError("previous");
             System.out.println("PASS 11200 new parts, 44 probes, fallback and retry");
         } finally {
             pool.shutdownNow();

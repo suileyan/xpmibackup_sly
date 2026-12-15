@@ -11,6 +11,11 @@ public final class PartPresence {
     private final LinkedHashMap<String, FutureTask<String>> windows = new LinkedHashMap<>();
 
     public boolean needsDigest(String key, int offset, Callable<String> probe) throws java.io.IOException {
+        return state(key, offset, probe) != '0';
+    }
+
+    // 0 缺失，1 当前目录或旧端待确认，2 旧会话候选，仍须校验摘要。
+    public char state(String key, int offset, Callable<String> probe) throws java.io.IOException {
         FutureTask<String> task;
         synchronized (windows) {
             task = windows.get(key);
@@ -23,9 +28,9 @@ public final class PartPresence {
         task.run(); // FutureTask 仅执行一次，网络等待不占用 windows 锁。
         try {
             String bits = task.get();
-            return bits == null || bits.length() != WIDTH || bits.charAt(offset) != '0';
+            return bits == null || bits.length() != WIDTH ? '1' : bits.charAt(offset);
         } catch (ExecutionException e) {
-            return true;
+            return '1';
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new java.io.InterruptedIOException("part probe interrupted");

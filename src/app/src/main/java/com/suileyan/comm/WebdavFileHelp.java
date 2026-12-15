@@ -370,16 +370,16 @@ public class WebdavFileHelp {
     private static final PartPresence PRESENCE = new PartPresence();
     private static final Pattern PART_SUFFIX = Pattern.compile("[.]part([0-9]{5})$");
 
-    private static boolean needsDigest(String path, File part) throws java.io.IOException {
+    private static char partState(String path, File part) throws java.io.IOException {
         var matcher = PART_SUFFIX.matcher(path);
-        if (!matcher.find()) return true;
+        if (!matcher.find()) return '1';
         var index = Integer.parseInt(matcher.group(1));
         var offset = index % PartPresence.WIDTH;
         var window = "v1:" + (index - offset);
         var url = remoteUrl(path.substring(0, matcher.start()));
         // 每次切片都用独立临时目录，重试时重新探测之前传好的分片。
         var key = part.getParent() + "|" + url + "|" + window;
-        return PRESENCE.needsDigest(key, offset, () -> {
+        return PRESENCE.state(key, offset, () -> {
             var request = newRequest(url).method("OPTIONS", null).header("X-Miback-Window", window).build();
             var call = getClient().newCall(request);
             call.timeout().timeout(10, TimeUnit.SECONDS);
@@ -391,13 +391,16 @@ public class WebdavFileHelp {
     }
 
     /** 旧版电脑端的普通 HEAD 只返回长度。缺少摘要时保持原来的 PUT 流程。 */
-    private static boolean samePart(String path, long size, String digest) {
+    private static boolean samePart(String path, long size, String digest, boolean reuse) {
         var length = Long.toString(size);
-        var request = newRequest(remoteUrl(path)).head()
+        var builder = newRequest(remoteUrl(path));
+        if (reuse) builder.post(RequestBody.create(null, new byte[0])).header("X-Miback-Reuse", digest);
+        else builder.head();
+        var request = builder
                 .header("X-Miback-Part-Length", length)
                 .header("Cache-Control", "no-cache").build();
         try (var response = getClient().newCall(request).execute()) {
-            return response.code() == 200 && length.equals(response.header("Content-Length"))
+            return response.code() == 200 && length.equals(response.header(reuse ? "X-Miback-Part-Length" : "Content-Length"))
                     && digest.equalsIgnoreCase(response.header(PART_DIGEST));
         } catch (java.io.IOException e) {
             LogHelp.w(TAG, "分片检查失败，将正常上传: " + path + " " + e.getMessage());
@@ -421,7 +424,8 @@ public class WebdavFileHelp {
         var paired = ConfigHelp.getString("pc_paired_addr", "");
         var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
         var digest = pc ? com.suileyan.upload.PartHashes.get(localFile) : null;
-        if (digest != null && needsDigest(remotePath, localFile) && samePart(remotePath, fileSize, digest)) {
+        var state = digest == null ? '0' : partState(remotePath, localFile);
+        if (state != '0' && samePart(remotePath, fileSize, digest, state == '2')) {
             LogHelp.i(TAG, "电脑分片 SHA-256 一致，跳过上传: " + remotePath);
             if (cb != null) {
                 cb.onProgress(taskId, fileSize, fileSize);
