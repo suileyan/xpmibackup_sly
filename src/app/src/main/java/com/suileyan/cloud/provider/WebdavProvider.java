@@ -47,6 +47,14 @@ public class WebdavProvider extends AbstractCloudProvider implements CloudProvid
         return withAccount(() -> WebdavFileHelp.listEntries(remoteDir));
     }
 
+    public List<RemoteEntry> retentionEntries(String dir) throws CloudException {
+        return withAccount(() -> WebdavFileHelp.retentionEntries(dir));
+    }
+
+    public boolean hasDescriptor(String dir) throws CloudException {
+        return withAccount(() -> WebdavFileHelp.hasDescriptor(dir));
+    }
+
     @Override
     public void mkdirs(String remoteDir) throws CloudException {
         withAccountVoid(() -> WebdavFileHelp.mkdirs(remoteDir));

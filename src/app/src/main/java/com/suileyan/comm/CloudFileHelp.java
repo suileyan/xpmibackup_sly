@@ -189,6 +189,19 @@ public class CloudFileHelp {
         return allowCleanup;
     }
 
+    public static boolean hasDescriptor(String dir) {
+        try {
+            var provider = currentProvider();
+            if (provider instanceof com.suileyan.cloud.provider.WebdavProvider dav) {
+                return dav.hasDescriptor(dir);
+            }
+            return BackupRetention.hasDescriptor(normalizeChunkEntries(provider.listEntries(dir)));
+        } catch (Exception e) {
+            logError("hasDescriptor failed", e);
+            return false;
+        }
+    }
+
     /** 只比较当前目标的描述文件，避免复用上轮或另一个账号的目录缓存。 */
     public static boolean sameDescriptor(String dir, File local) throws Exception {
         var copy = File.createTempFile("mibak_descriptor", ".tmp");
@@ -376,7 +389,9 @@ public class CloudFileHelp {
             if (max <= 0) return;
             var provider = currentProvider();
             var root = ConfigHelp.getString("backup_path", "");
-            var targets = BackupRetention.expired(root, currentDir, max, provider::listEntries);
+            BackupRetention.Directory directory = provider instanceof com.suileyan.cloud.provider.WebdavProvider dav
+                    ? dav::retentionEntries : provider::listEntries;
+            var targets = BackupRetention.expired(root, currentDir, max, directory);
             for (var dir : targets) {
                 if (!provider.id().equals(currentProvider().id())) return;
                 provider.deleteDir(dir);

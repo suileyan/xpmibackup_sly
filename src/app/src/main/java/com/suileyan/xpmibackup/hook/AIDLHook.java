@@ -1268,7 +1268,7 @@ public class AIDLHook {
             throw new IllegalStateException("无法定位 descript.xml，暂不上传 end");
         }
         var descriptor = new File(backupDir, "descript.xml");
-        var remotePresent = com.suileyan.comm.BackupRetention.hasDescriptor(CloudFileHelp.listEntries(remoteDir));
+        var remotePresent = CloudFileHelp.hasDescriptor(remoteDir);
         com.suileyan.comm.BackupCompletion.beforeEnd(end, descriptor, remotePresent,
                 () -> CloudFileHelp.sameDescriptor(remoteDir, descriptor), () -> {
                     if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) return false;

@@ -31,12 +31,20 @@ public final class BackupRetention {
         }
     }
 
+    static boolean relevant(RemoteEntry e) {
+        return e.directory || "descript.xml".equals(e.name) || "end".equals(e.name) || unfinished(e.name);
+    }
+
+    private static boolean unfinished(String name) {
+        return name != null && (name.contains(".mibackpart.") || name.endsWith(".mibak.uploading.json"));
+    }
+
     private static boolean closed(List<RemoteEntry> entries) {
         if (!hasDescriptor(entries)) return false;
         boolean found = false;
         for (var file : entries) {
             if (file.directory || file.name == null) continue;
-            if (file.name.contains(".mibackpart.") || file.name.endsWith(".mibak.uploading.json")) return false;
+            if (unfinished(file.name)) return false;
             if ("end".equals(file.name) && file.size == 0) found = true;
         }
         return found;

@@ -11,7 +11,7 @@ import java.io.FileNotFoundException;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.net.URLEncoder;
-import java.nio.charset.StandardCharsets;
+import java.util.function.Consumer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -36,16 +36,6 @@ public class WebdavFileHelp {
 
     // PROPFIND成功响应的HTTP状态码（Multi-Status），用于准确判断连接是否真正可达
     private static final int HTTP_MULTISTATUS = 207;
-
-    // PROPFIND 解析正则（预编译，避免每次列表都重新编译，NEW-L-15）
-    private static final Pattern HREF_PATTERN =
-            Pattern.compile("<\\w*:?href>([^<]+)</\\w*:?href>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern RESPONSE_PATTERN =
-            Pattern.compile("<\\w*:?response[\\s\\S]*?</\\w*:?response>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern LENGTH_PATTERN =
-            Pattern.compile("<\\w*:?getcontentlength>(\\d+)</\\w*:?getcontentlength>", Pattern.CASE_INSENSITIVE);
-    private static final Pattern DIR_PATTERN =
-            Pattern.compile("<\\w*:?collection\\s*/?>", Pattern.CASE_INSENSITIVE);
 
     // 单例OkHttpClient：内部含连接池/线程池，必须全局复用，否则每次new都会重新握手且造成资源泄漏
     private static volatile OkHttpClient sClient;
@@ -159,14 +149,15 @@ public class WebdavFileHelp {
         return base + encoded;
     }
 
-    /** 执行PROPFIND请求，返回[状态码, 响应XML] */
-    private static String[] propfind(String url, int depth) throws Exception {
+    private static int propfind(String url, int depth, Consumer<RemoteEntry> sink) throws Exception {
         var body = RequestBody.create(XML, XML_BODY);
         var request = newRequest(url).method("PROPFIND", body)
-            .header("Depth", String.valueOf(depth)).build();
+                .header("Depth", String.valueOf(depth)).build();
         try (var resp = getClient().newCall(request).execute()) {
-            var xml = resp.body() != null ? resp.body().string() : "";
-            return new String[]{ String.valueOf(resp.code()), xml };
+            if (sink != null && resp.isSuccessful() && resp.body() != null) {
+                WebdavListing.parse(resp.body().charStream(), sink);
+            }
+            return resp.code();
         }
     }
 
@@ -181,10 +172,9 @@ public class WebdavFileHelp {
      */
     public static boolean testConnection() throws Exception {
         var url = baseUrl();
-        var res = propfind(url, 0);
-        var code = Integer.parseInt(res[0]);
+        var code = propfind(url, 0, null);
         var ok = code == HTTP_MULTISTATUS;
-        LogHelp.i(TAG, "WebDAV test " + (ok ? "OK" : "FAILED") + " http=" + res[0] + " host=" + hostOf(url));
+        LogHelp.i(TAG, "WebDAV test " + (ok ? "OK" : "FAILED") + " http=" + code + " host=" + hostOf(url));
         if (ok) {
             return true;
         }
@@ -208,85 +198,48 @@ public class WebdavFileHelp {
         return dirs;
     }
 
-    /** 列出指定路径下的子项名称 */
-    private static List<String> listDirectory(String path) throws Exception {
-        var names = new ArrayList<String>();
+    private static void visit(String path, Consumer<RemoteEntry> sink) throws Exception {
         var url = remoteUrl(path);
         if (!url.endsWith("/")) url += "/";
-        // propfind返回[状态码, xml]，取响应体
-        var xml = propfind(url, 1)[1];
-        // 兼容不同服务器的命名空间前缀（D:/d:/oc:/lp1:/无前缀），大小写不敏感
-        // PROPFIND首个href是当前目录本身，跳过它
-        var matcher = HREF_PATTERN.matcher(xml);
-        var first = true;
-        while (matcher.find()) {
-            var href = matcher.group(1);
-            var clean = href.replaceAll("/$", "");
-            var lastSlash = clean.lastIndexOf('/');
-            var name = lastSlash >= 0 ? clean.substring(lastSlash + 1) : clean;
-            // 第一个 href 是目录自身，无条件跳过（即使为空名也不影响后续推进，NEW-L-16）
-            if (first) {
-                first = false;
-                continue;
-            }
-            if (name.isEmpty()) continue;
-            var safe = safeEntryName(decodeName(name));
-            if (!safe.isEmpty()) names.add(safe);
-        }
+        int status = propfind(url, 1, sink);
+        if (status == 404) return;
+        if (status < 200 || status >= 300) throw new java.io.IOException("WebDAV PROPFIND HTTP " + status);
+    }
+
+    private static List<String> listDirectory(String path) throws Exception {
+        var names = new ArrayList<String>();
+        visit(path, entry -> names.add(entry.name));
         return names;
     }
 
-    /** 列出指定WebDAV目录下的文件条目，路径相对于WebDAV根URL */
     public static List<RemoteEntry> listEntries(String path) throws Exception {
         var entries = new ArrayList<RemoteEntry>();
-        var url = remoteUrl(path);
-        if (!url.endsWith("/")) url += "/";
-        var xml = propfind(url, 1)[1];
-        var matcher = RESPONSE_PATTERN.matcher(xml);
-        var first = true;
-        while (matcher.find()) {
-            var block = matcher.group();
-            var hrefMatcher = HREF_PATTERN.matcher(block);
-            if (!hrefMatcher.find()) continue;
-            var href = hrefMatcher.group(1).replaceAll("/$", "");
-            var lastSlash = href.lastIndexOf('/');
-            var name = lastSlash >= 0 ? href.substring(lastSlash + 1) : href;
-            // 第一个 response 是目录自身，无条件跳过（即使 name 为空也不影响后续推进，VRF-M-01）
-            if (first) {
-                first = false;
-                continue;
-            }
-            if (name.isEmpty()) continue;
-            var lengthMatcher = LENGTH_PATTERN.matcher(block);
-            var isDir = DIR_PATTERN.matcher(block).find();
-            var size = (!isDir && lengthMatcher.find()) ? Long.parseLong(lengthMatcher.group(1)) : 0L;
-            // 服务端 href 是 URL 编码的，解码后返回避免二次编码（NEW-M-08）；
-            // 解码后仍须净化——被攻陷的服务端可用 %2F/.. 构造路径穿越（HIGH-09）
-            var safe = safeEntryName(decodeName(name));
-            if (safe.isEmpty()) continue;
-            entries.add(new RemoteEntry(safe, size, isDir, System.currentTimeMillis()));
-        }
+        visit(path, entries::add);
         LogHelp.i(TAG, "WebDAV listEntries OK dir=" + path + " count=" + entries.size());
         return entries;
     }
 
-    /** 远端条目名净化（HIGH-09）：href 末段可能含 .. / 路径分隔符 / NUL，
-     *  一旦被 deleteDir 回退逻辑拼进远端路径即构成服务端路径穿越。非法名直接丢弃。 */
-    private static String safeEntryName(String name) {
-        if (name == null) return "";
-        var n = name.trim();
-        if (n.isEmpty() || ".".equals(n) || "..".equals(n)) return "";
-        if (n.indexOf('/') >= 0 || n.indexOf('\\') >= 0 || n.indexOf('\u0000') >= 0) return "";
-        return n;
+    /** 保留策略只关心时间戳目录、收尾文件与未完成标记。 */
+    public static List<RemoteEntry> retentionEntries(String path) throws Exception {
+        var entries = new ArrayList<RemoteEntry>();
+        visit(path, e -> {
+            if (BackupRetention.relevant(e)) entries.add(e);
+        });
+        return entries;
     }
 
-    /** URL 解码 WebDAV 返回的名称（NEW-M-08）；解码失败时原样返回 */
-    private static String decodeName(String name) {
-        try {
-            return java.net.URLDecoder.decode(name, "UTF-8");
-        } catch (Exception e) {
-            return name;
+    /** 电脑接收端明确支持 HEAD，收尾无需列出数万分片。普通 WebDAV 仍走目录枚举。 */
+    public static boolean hasDescriptor(String path) throws Exception {
+        if (pairedPc()) {
+            var url = remoteUrl(path + "/descript.xml");
+            try (var resp = getClient().newCall(newRequest(url).head().build()).execute()) {
+                if (resp.code() == 404) return false;
+                if (resp.code() == 200 && resp.header("Content-Length") != null) {
+                    return Long.parseLong(resp.header("Content-Length")) > 0;
+                }
+            }
         }
+        return BackupRetention.hasDescriptor(retentionEntries(path));
     }
 
     /** 创建远程目录（MKCOL） */
