@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"net/http/httptest"
@@ -41,7 +42,11 @@ func TestCrossSession(t *testing.T) {
 	if probe("OPTIONS", "").Header().Get("X-Miback-Presence")[0] != '2' || probe("POST", "bad").Code != 404 {
 		t.Fatal("candidate")
 	}
-	if probe("POST", "abc").Code != 200 || probe("POST", "abc").Code != 409 {
+	result := probe("POST", "abc")
+	if mode := result.Header().Get("X-Miback-Reuse-Mode"); mode != "clone" && mode != "copy" {
+		t.Fatalf("unexpected reuse mode %q", mode)
+	}
+	if result.Code != 200 || probe("POST", "abc").Code != 409 {
 		t.Fatal("publish")
 	}
 	os.WriteFile(src, []byte("xyz"), 0600)
@@ -52,5 +57,95 @@ func TestCrossSession(t *testing.T) {
 	os.WriteFile(filepath.Join(old, "end"), nil, 0600)
 	if probe("POST", "xyz").Code != 404 {
 		t.Fatal("complete session")
+	}
+}
+
+func TestReuseSnapshotValidation(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("abc")))
+	// 即使本机不支持克隆，也要验证实际读取的是快照，不能仅校验源。
+	snapshot := func(content string) func(*os.File, string, int64) *os.File {
+		return func(_ *os.File, tmp string, _ int64) *os.File {
+			f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = f.WriteString(content); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			return f
+		}
+	}
+	for _, bad := range []string{"abd", "ab", "abcd"} {
+		if mode := copyMatchingPart(src, dst, 3, digest, snapshot(bad)); mode != "" {
+			t.Fatalf("bad snapshot %q was published", bad)
+		}
+	}
+	if mode := copyMatchingPart(src, dst, 3, digest, snapshot("abc")); mode != "clone" {
+		t.Fatalf("valid snapshot: %q", mode)
+	}
+	if err := os.WriteFile(dst, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if mode := copyMatchingPart(src, dst, 3, digest, snapshot("abc")); mode != "" {
+		t.Fatal("overwrote existing destination")
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "existing" {
+		t.Fatal(err, string(b))
+	}
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	fallback := func(*os.File, string, int64) *os.File { return nil }
+	if mode := copyMatchingPart(src, dst, 3, digest, fallback); mode != "copy" {
+		t.Fatalf("fallback: %q", mode)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 2 {
+		t.Fatalf("temporary files remain %v %v", files, err)
+	}
+}
+
+func TestReuseConcurrentPublication(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "old"), filepath.Join(dir, "new")
+	// 跨越 Windows 克隆对齐边界并留下非对齐尾部。
+	data := append(bytes.Repeat([]byte("12345678"), 32768), 1, 2, 3)
+	if err := os.WriteFile(src, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	results := make(chan string, 4)
+	for i := 0; i < 4; i++ {
+		go func() { results <- copyMatchingPart(src, dst, int64(len(data)), digest, clonePart) }()
+	}
+	winners := 0
+	for i := 0; i < 4; i++ {
+		if mode := <-results; mode != "" {
+			t.Log("filesystem reuse mode", mode)
+			winners++
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("%d publications", winners)
+	}
+	if err := os.WriteFile(dst, []byte("new content"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(src); err != nil || !bytes.Equal(b, data) {
+		t.Fatal("changed source", err)
+	}
+	if err := os.Remove(src); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(dst); err != nil || string(b) != "new content" {
+		t.Fatal("lost destination", err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+		t.Fatalf("temporary files remain %v %v", files, err)
 	}
 }

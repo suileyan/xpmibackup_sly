@@ -75,39 +75,57 @@ func serveReuse(w http.ResponseWriter, r *http.Request, rel string) {
 		if r.Context().Err() != nil {
 			return
 		}
-		if copyMatchingPart(filepath.Join(dir, filepath.Base(local)), local, size, digest) {
+		if mode := copyMatchingPart(filepath.Join(dir, filepath.Base(local)), local, size, digest, clonePart); mode != "" {
 			ok = true
+			w.Header().Set("X-Miback-Reuse-Mode", mode)
 			w.Header().Set(partDigestHeader, digest)
 			w.Header().Set("X-Miback-Part-Length", length)
 			w.WriteHeader(200)
-			logf("跨会话复用 %s %s", rel, human(size))
+			logf("跨会话复用 %s %s %s", mode, rel, human(size))
 			return
 		}
 	}
 	w.WriteHeader(404)
 }
 
-func copyMatchingPart(src, dst string, size int64, digest string) bool {
+// clone 成功时返回独立的临时文件，失败时只清理自己创建的文件。
+// 不允许用源文件的硬链接替代，任一会话的写入都不能修改另一份备份。
+func copyMatchingPart(src, dst string, size int64, digest string, clone func(*os.File, string, int64) *os.File) string {
 	st, err := os.Lstat(src)
 	if err != nil || !st.Mode().IsRegular() || st.Size() != size {
-		return false
+		return ""
 	}
 	f, err := os.Open(src)
 	if err != nil {
-		return false
+		return ""
 	}
 	defer f.Close()
-	// 本地复制保证源和目标相互独立。摘要只覆盖实际写入新文件的字节。
+	if opened, err := f.Stat(); err != nil || !os.SameFile(st, opened) || opened.Size() != size {
+		return ""
+	}
 	tmp := fmt.Sprintf("%s.mibackpart.%d.%d", dst, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return false
-	}
-	defer os.Remove(tmp)
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(f, size+1))
-	if out.Close() != nil || err != nil || n != size || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), digest) {
-		return false
+	mode := "clone"
+	out := clone(f, tmp, size)
+	var n int64
+	if out != nil {
+		defer os.Remove(tmp)
+		// 直接校验克隆结果，旧会话并发更新也不会影响摘要。
+		n, err = io.Copy(h, io.NewSectionReader(out, 0, size+1))
+	} else {
+		mode = "copy"
+		if free, e := freeSpaceAt(filepath.Dir(dst)); e == nil && uint64(size) > free {
+			return ""
+		}
+		out, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return ""
+		}
+		defer os.Remove(tmp)
+		n, err = io.Copy(io.MultiWriter(out, h), io.NewSectionReader(f, 0, size+1))
 	}
-	return publishMerge(tmp, dst) == nil
+	if out.Close() != nil || err != nil || n != size || !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), digest) || publishMerge(tmp, dst) != nil {
+		return ""
+	}
+	return mode
 }
