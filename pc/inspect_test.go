@@ -59,6 +59,9 @@ func TestInspectBackups(t *testing.T) {
 	manifest.Version = 2
 	manifest.Checksums = []string{strings.Repeat("a", 64), strings.Repeat("b", 64)}
 	writeManifest()
+	expect("数据异常")
+	manifest.ChecksumAlgorithm = "SHA-256"
+	writeManifest()
 	expect("结构完整")
 	manifest.Checksums[0] = "bad"
 	writeManifest()

@@ -22,6 +22,12 @@ public final class PartRestore {
 
     public static void merge(File parent, OutputStream out, long parts, long size, long chunkSize,
                              Download download) throws Exception {
+        merge(parent, out, parts, size, chunkSize, java.util.Collections.emptyList(), download);
+    }
+
+    public static void merge(File parent, OutputStream out, long parts, long size, long chunkSize,
+                             java.util.List<String> hashes, Download download) throws Exception {
+        var digest = hashes.isEmpty() ? null : java.security.MessageDigest.getInstance("SHA-256");
         var files = new ArrayDeque<File>();
         var pending = new ArrayDeque<Future<?>>();
         var pool = new ThreadPoolExecutor(3, 3, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>()) {
@@ -49,7 +55,13 @@ public final class PartRestore {
                 }
                 try (var in = new FileInputStream(file)) {
                     int n;
-                    while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                    while ((n = in.read(buffer)) != -1) {
+                        if (digest != null) digest.update(buffer, 0, n);
+                        out.write(buffer, 0, n);
+                    }
+                }
+                if (digest != null && !PartHashes.hex(digest).equalsIgnoreCase(hashes.get((int) i))) {
+                    throw new IOException("SHA-256 mismatch for part " + i);
                 }
                 if (!file.delete()) throw new IOException("cannot release part: " + file);
                 files.remove();

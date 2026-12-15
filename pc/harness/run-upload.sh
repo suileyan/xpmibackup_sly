@@ -31,6 +31,7 @@ javac -encoding UTF-8 -d "$OUT" \
   "$APP_SRC/upload/UploadPaths.java" \
   "$APP_SRC/upload/DeleteDecision.java" \
   "$APP_SRC/upload/DeleteGuard.java" \
+  "$APP_SRC/upload/PartHashes.java" \
   "$APP_SRC/upload/PartRestore.java" \
   "$APP_SRC/upload/PartTask.java" \
   "$APP_SRC/upload/PartUploadEngine.java" \

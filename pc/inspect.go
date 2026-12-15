@@ -83,7 +83,7 @@ func readPartManifest(filename string) (partManifest, error) {
 		return m, fmt.Errorf("清单长度、分片大小或数量不一致")
 	}
 	if m.Version == 2 || len(m.Checksums) > 0 {
-		if len(m.Checksums) != m.Parts || (m.ChecksumAlgorithm != "" && !strings.EqualFold(m.ChecksumAlgorithm, "SHA-256")) {
+		if len(m.Checksums) != m.Parts || ((m.Version == 2 || m.ChecksumAlgorithm != "") && !strings.EqualFold(m.ChecksumAlgorithm, "SHA-256")) {
 			return m, fmt.Errorf("校验算法或校验值数量异常")
 		}
 		for i, h := range m.Checksums {

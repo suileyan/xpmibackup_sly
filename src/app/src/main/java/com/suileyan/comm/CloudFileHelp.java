@@ -487,6 +487,8 @@ public class CloudFileHelp {
         var engine = new PartUploadEngine(uploadConfig, taskId, localFile.getAbsolutePath());
         var finished = false;
         var uploaded = new java.util.concurrent.atomic.AtomicLong(0L);
+        // 生产线程按原文件顺序切片，校验值顺序与网络任务完成顺序无关。
+        var checksums = new org.json.JSONArray();
         try (var fis = new FileInputStream(localFile)) {
             for (var i = 0L; i < totalParts; i++) {
                 engine.throwIfFailed();
@@ -518,6 +520,7 @@ public class CloudFileHelp {
                         }
                     }
                     final var hash = PartHashes.hex(digest);
+                    checksums.put(hash);
                     final var partSize = partFile.length();
                     final var partIndex = (int) i;
                     // 背压等待 + 提交由引擎负责（等待期间响应取消）；取不到额度返回 false → 已取消
@@ -609,7 +612,9 @@ public class CloudFileHelp {
         }
 
         var manifest = new JSONObject();
-        manifest.put("version", 1);
+        manifest.put("version", 2);
+        manifest.put("checksumAlgorithm", "SHA-256");
+        manifest.put("checksums", checksums);
         manifest.put("name", localFile.getName());
         manifest.put("size", fileSize);
         manifest.put("chunkSize", chunkSize);
@@ -638,9 +643,10 @@ public class CloudFileHelp {
      */
     private static String downloadChunked(String remotePath, String localPath) throws Exception {
         var localFile = new File(localPath);
-        var parent = localFile.getParentFile();
+        var parent = localFile.getAbsoluteFile().getParentFile();
         if (parent != null) parent.mkdirs();
 
+        File staged = null;
         var manifestFile = File.createTempFile("mibak_manifest", ".json", parent);
         try {
             var manifestResult = "";
@@ -653,47 +659,40 @@ public class CloudFileHelp {
             if (manifestResult == null || manifestResult.startsWith("ERROR:")) {
                 return null;
             }
-            var manifest = (JSONObject) null;
-            try {
-                manifest = new JSONObject(new String(java.nio.file.Files.readAllBytes(manifestFile.toPath()), java.nio.charset.StandardCharsets.UTF_8));
-            } catch (Exception e) {
-                LogHelp.d(TAG, "invalid chunk manifest, fallback to single file: " + remotePath + MANIFEST_SUFFIX);
-                return null;
-            }
+            if (manifestFile.length() > (16L << 20)) throw new java.io.IOException("chunk manifest too large");
+            var manifest = new JSONObject(new String(java.nio.file.Files.readAllBytes(manifestFile.toPath()), java.nio.charset.StandardCharsets.UTF_8));
+            var version = manifest.has("version") ? manifest.getInt("version") : 1;
             var parts = manifest.optLong("parts", 0L);
             var declaredSize = manifest.optLong("size", 0L);
             var chunkSize = manifest.optLong("chunkSize", 0L);
             // 交叉校验：parts 必须等于 ceil(size/chunkSize)，且均在合理上限内
-            if (parts <= 0 || parts > MAX_CHUNK_PARTS || declaredSize < 0 || declaredSize > MAX_CHUNK_FILE_SIZE) {
-                LogHelp.w(TAG, "chunk manifest rejected (out of range): parts=" + parts + " size=" + declaredSize);
-                return null;
+            if (parts <= 0 || parts > MAX_CHUNK_PARTS || declaredSize <= 0 || declaredSize > MAX_CHUNK_FILE_SIZE
+                    || chunkSize <= 0 || (declaredSize - 1) / chunkSize + 1 != parts) {
+                throw new java.io.IOException("invalid chunk manifest: parts=" + parts + " size=" + declaredSize);
             }
-            if (declaredSize > 0 && chunkSize > 0) {
-                var expectedParts = (declaredSize + chunkSize - 1L) / chunkSize;
-                if (expectedParts != parts) {
-                    LogHelp.w(TAG, "chunk manifest inconsistent: parts=" + parts + " expected=" + expectedParts);
-                    return null;
-                }
+            if (version == 2 && !new File(remotePath).getName().equals(manifest.getString("name"))) {
+                throw new java.io.IOException("chunk manifest filename mismatch");
             }
+            var hashes = new java.util.ArrayList<String>();
+            if (manifest.has("checksums")) {
+                var values = manifest.getJSONArray("checksums");
+                if (values.length() != parts) throw new java.io.IOException("invalid checksum count");
+                for (int i = 0; i < values.length(); i++) hashes.add(values.getString(i));
+            }
+            PartHashes.validate(version, parts, manifest.optString("checksumAlgorithm", version == 2 ? "" : "SHA-256"), hashes);
             // 固定三个下载槽，按序消费后立即释放，避免同时保留整套分片和完整文件。
-            try (var out = new FileOutputStream(localFile)) {
-                com.suileyan.upload.PartRestore.merge(parent, out, parts, declaredSize, chunkSize, (idx, file) -> {
+            staged = File.createTempFile("mibak_restore", ".tmp", parent);
+            try (var out = new FileOutputStream(staged)) {
+                com.suileyan.upload.PartRestore.merge(parent, out, parts, declaredSize, chunkSize, hashes, (idx, file) -> {
                     var result = downloadSingle(remotePath + ".part" + partName(idx), file.getAbsolutePath());
                     if (result == null || result.startsWith("ERROR:")) throw new java.io.IOException(result);
                 });
             }
-            // 最终大小校验：与声明 size 不一致（超出或截断）都视为数据异常，删除半成品（HIGH-09 / NEW-L-05）
-            if (declaredSize > 0 && localFile.length() != declaredSize) {
-                LogHelp.e(TAG, "chunk download size mismatch: local=" + localFile.length() + " declared=" + declaredSize);
-                deleteTempFile(localFile);
-                throw new IllegalStateException("chunk download size mismatch");
-            }
+            if (staged.length() != declaredSize) throw new java.io.IOException("chunk download size mismatch");
+            java.nio.file.Files.move(staged.toPath(), localFile.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             return "OK: " + remotePath + " -> " + localPath + " (chunked)";
-        } catch (Exception e) {
-            // 下载失败：删除半成品本地文件，避免下次合并旧分片损坏数据（HIGH-11）
-            deleteTempFile(localFile);
-            throw e;
         } finally {
+            if (staged != null) deleteTempFile(staged);
             deleteTempFile(manifestFile);
         }
     }

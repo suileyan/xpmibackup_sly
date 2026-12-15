@@ -92,6 +92,7 @@ public class UploadReliabilityT {
         testFailFast();
         testLargeSchedule();
         testRestore();
+        testPartHashes();
 
         System.out.println();
         System.out.println("通过 " + passed + " / 失败 " + failed);
@@ -296,6 +297,41 @@ public class UploadReliabilityT {
         } finally {
             cancelled.stopAndAwait();
         }
+    }
+
+    static void testPartHashes() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory("hashrestore").toFile();
+        var hashes = List.of("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "18ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4");
+        com.suileyan.upload.PartHashes.validate(1, 2, "", List.of());
+        com.suileyan.upload.PartHashes.validate(2, 2, "SHA-256", hashes);
+        var out = new java.io.ByteArrayOutputStream();
+        com.suileyan.upload.PartRestore.merge(dir, out, 2, 4, 3, hashes,
+                (idx, file) -> java.nio.file.Files.writeString(file.toPath(), idx == 0 ? "abc" : "d"));
+        check("v2 valid SHA-256", out.toString().equals("abcd"));
+        try {
+            com.suileyan.upload.PartRestore.merge(dir, out, 2, 4, 3, hashes,
+                    (idx, file) -> java.nio.file.Files.writeString(file.toPath(), idx == 0 ? "abc" : "x"));
+            check("same-length corruption", false);
+        } catch (java.io.IOException e) {
+            check("same-length corruption", e.getMessage().contains("SHA-256 mismatch for part 1"));
+        }
+        try {
+            com.suileyan.upload.PartHashes.validate(2, 2, "SHA-256", List.of());
+            check("missing v2 hashes", false);
+        } catch (java.io.IOException expected) {
+            check("missing v2 hashes", true);
+        }
+        for (var algorithm : List.of("", "MD5", "SHA-256")) {
+            try {
+                com.suileyan.upload.PartHashes.validate(2, 2, algorithm,
+                        algorithm.equals("SHA-256") ? List.of(hashes.get(0), "bad") : hashes);
+                check("invalid digest or algorithm accepted", false);
+            } catch (java.io.IOException expected) {
+                check("reject invalid digest or algorithm " + algorithm, true);
+            }
+        }
+        dir.delete();
     }
 
     static void testRestore() throws Exception {

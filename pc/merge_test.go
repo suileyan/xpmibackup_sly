@@ -26,6 +26,7 @@ func mergeFixture(t *testing.T, v int) (root, rel string) {
 			t.Fatal(err)
 		}
 		if v == 2 {
+			m.ChecksumAlgorithm = "SHA-256"
 			m.Checksums = append(m.Checksums, fmt.Sprintf("%x", sha256.Sum256([]byte(data))))
 		}
 	}
