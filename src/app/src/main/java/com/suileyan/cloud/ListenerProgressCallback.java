@@ -1,6 +1,7 @@
 package com.suileyan.cloud;
 
 import com.suileyan.comm.LogHelp;
+import com.suileyan.comm.BackupWatch;
 import com.suileyan.comm.ProgressCallbackHelp;
 
 /**
@@ -34,6 +35,7 @@ public class ListenerProgressCallback implements ProgressCallback {
     @Override
     public void onProgress(String taskId, long current, long total) {
         recordSpeed(taskId, current);
+        BackupWatch.progress(taskId, current, total);
         if (listener == null) return;
         trace(taskId, current, total);
         invoke(listener, "D0", new Class[]{String.class, long.class, long.class},
@@ -44,8 +46,11 @@ public class ListenerProgressCallback implements ProgressCallback {
     public void onFinish(String taskId, int code, String msg) {
         if (listener == null) return;
         LogHelp.i(TAG, "progress finish task=" + taskId + " code=" + code + " item=" + itemOf(taskId));
-        invoke(listener, "l0", new Class[]{String.class, int.class, String.class},
+        BackupWatch.phase(taskId, "等待宿主完成回调返回");
+        boolean delivered = invoke(listener, "l0", new Class[]{String.class, int.class, String.class},
                 ProgressCallbackHelp.safeString(taskId), code, ProgressCallbackHelp.safeString(msg));
+        if (!delivered) LogHelp.e(TAG, "完成回调未送达 task=" + taskId + " code=" + code);
+        BackupWatch.finish(taskId, delivered && code == 0);
     }
 
     // ---------- 实时速率统计（进度页角标用） ----------
@@ -173,7 +178,7 @@ public class ListenerProgressCallback implements ProgressCallback {
     private static final java.util.Set<String> WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /** 优先按混淆名解析，失败后按参数签名兜底查找回调方法（结果缓存） */
-    private static void invoke(Object target, String method, Class<?>[] types, Object... args) {
+    private static boolean invoke(Object target, String method, Class<?>[] types, Object... args) {
         var key = target.getClass().getName() + "#" + method + java.util.Arrays.toString(types);
         var cached = METHOD_CACHE.get(key);
         java.lang.reflect.Method resolved;
@@ -191,7 +196,7 @@ public class ListenerProgressCallback implements ProgressCallback {
                 LogHelp.w(TAG, "progress callback not found: " + method + " on "
                         + target.getClass().getName() + " " + java.util.Arrays.toString(types));
             }
-            return;
+            return false;
         }
         try {
             // 宿主监听器是匿名内部类（包内可见）：跨包 invoke 其 public 方法会 IllegalAccessException，
@@ -201,11 +206,13 @@ public class ListenerProgressCallback implements ProgressCallback {
         }
         try {
             resolved.invoke(target, args);
+            return true;
         } catch (Throwable e) {
             if (WARNED.add(key + "@invoke")) {
                 LogHelp.w(TAG, "progress callback failed: " + method + " on " + target.getClass().getName()
                         + ": " + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
             }
+            return false;
         }
     }
 

@@ -14,6 +14,7 @@ import android.os.ParcelFileDescriptor;
 import android.os.Parcelable;
 import android.os.ResultReceiver;
 import com.suileyan.cloud.RemoteEntry;
+import com.suileyan.comm.BackupWatch;
 import com.suileyan.comm.CloudFileHelp;
 import com.suileyan.comm.ConfigHelp;
 import com.suileyan.comm.LocalBackupFileHelp;
@@ -608,6 +609,7 @@ public class AIDLHook {
         // 记录"宿主发起本次上传"的时刻：取消判定必须以请求时刻为准，
         // 用线程池真正开跑的时刻会让排队中的上传在取消后照样执行
         final var requestAt = android.os.SystemClock.elapsedRealtime();
+        BackupWatch.queue(taskId, aidlPath);
         try {
             getUploadExecutor().execute(new Runnable() {
                 /**
@@ -621,6 +623,7 @@ public class AIDLHook {
         } catch (RejectedExecutionException e) {
             // 线程池拒绝执行时立即关闭文件描述符，避免泄漏（CRIT-06）
             logError("mock upload rejected by executor", e);
+            BackupWatch.finish(taskId, false);
             closeQuietly(pfd);
             notifyProgressFinish(listener, taskId, -1, "upload executor rejected");
         }
@@ -634,10 +637,12 @@ public class AIDLHook {
         // 排队期间备份已被取消：整个请求直接丢弃（否则会白复制几 GB 临时文件再白传）
         if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
             LogHelp.i(TAG, "upload request dropped (backup cancelled): " + aidlPath);
+            BackupWatch.finish(taskId, false);
             closeQuietly(pfd);
             return;
         }
         try {
+            BackupWatch.phase(taskId, "准备本地备份文件");
             keepDfsConnected(lpparam);
             uploadViaFd(pfd, aidlPath, listener, taskId, requestAt);
             keepDfsConnected(lpparam);
@@ -646,6 +651,7 @@ public class AIDLHook {
             notifyProgressFinish(listener, taskId, -1, e.getMessage());
         } finally {
             closeQuietly(pfd);
+            BackupWatch.finish(taskId, false);
         }
     }
 
@@ -1177,10 +1183,12 @@ public class AIDLHook {
                     + " item=" + BackupHook.describeNasTaskItem(hostClassLoader, taskId));
             // 补传失败必须先报告错误，避免远端出现已经结束的假象。
             if (isBackupEndFile(fileName) && !com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
+                BackupWatch.phase(taskId, "检查或补传 descript.xml");
                 uploadLocalDescriptorIfPresent(localFile.getParentFile(), remoteDir);
             }
             // 返回 false = 失败或被取消：绝不能继续走"成功"分支（原实现在这里静默失败，
             // 导致取消/失败后仍把本地源文件删掉）
+            BackupWatch.phase(taskId, "等待上传进度");
             var uploaded = CloudFileHelp.uploadWithProgress(
                     localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt,
                     "descript.xml".equals(fileName) ? () -> DESCRIPTOR_UPLOADED_DIRS.add(remoteDir) : null);

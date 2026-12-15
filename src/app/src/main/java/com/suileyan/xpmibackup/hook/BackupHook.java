@@ -65,6 +65,7 @@ public class BackupHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     var view = (View) param.thisObject;
+                    com.suileyan.comm.BackupWatch.attach(view);
                     view.post(() -> ProgressSpeedBadge.attach(view));
                 }
             };
@@ -544,6 +545,7 @@ public class BackupHook {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                     com.suileyan.comm.BackupCancel.markCancelled();
+                    com.suileyan.comm.BackupWatch.cancel();
                     LogHelp.i(TAG, "备份取消，保留已上传数据");
                 }
             });
