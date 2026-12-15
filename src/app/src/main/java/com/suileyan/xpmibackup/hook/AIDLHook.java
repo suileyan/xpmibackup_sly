@@ -649,7 +649,9 @@ public class AIDLHook {
             keepDfsConnected(lpparam);
         } catch (Exception e) {
             logError("mock upload failed", e);
-            notifyProgressFinish(listener, taskId, -1, e.getMessage());
+            if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
+                notifyProgressFinish(listener, taskId, -1, e.getMessage());
+            }
         } finally {
             closeQuietly(pfd);
             BackupWatch.finish(taskId, false);
@@ -1188,7 +1190,7 @@ public class AIDLHook {
             // 补传失败必须先报告错误，避免远端出现已经结束的假象。
             if (isBackupEndFile(fileName) && !com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 BackupWatch.phase(taskId, "检查或补传 descript.xml");
-                uploadLocalDescriptorIfPresent(localFile.getParentFile(), remoteDir);
+                uploadLocalDescriptorIfPresent(localFile, remoteDir, requestAt);
             }
             // 返回 false = 失败或被取消：绝不能继续走"成功"分支（原实现在这里静默失败，
             // 导致取消/失败后仍把本地源文件删掉）
@@ -1260,34 +1262,20 @@ public class AIDLHook {
     /**
      * 自动备份完成时补传本地备份描述文件
      */
-    private static void uploadLocalDescriptorIfPresent(File backupDir, String remoteDir) {
+    private static void uploadLocalDescriptorIfPresent(File end, String remoteDir, long requestAt) throws Exception {
+        var backupDir = end.getParentFile();
         if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
             throw new IllegalStateException("无法定位 descript.xml，暂不上传 end");
         }
-        var descriptFile = new File(backupDir, "descript.xml");
+        var descriptor = new File(backupDir, "descript.xml");
         var remotePresent = com.suileyan.comm.BackupRetention.hasDescriptor(CloudFileHelp.listEntries(remoteDir));
-        if (!descriptFile.exists() && remotePresent) return;
-        if (!descriptFile.isFile() || descriptFile.length() == 0) {
-            throw new IllegalStateException("未确认非空 descript.xml，暂不上传 end: " + remoteDir);
-        }
-        if (remotePresent) {
-            try {
-                if (CloudFileHelp.sameDescriptor(remoteDir, descriptFile)) return;
-            } catch (Exception e) {
-                throw new IllegalStateException("无法核对远端 descript.xml，暂不上传 end", e);
-            }
-        }
-        var result = CloudFileHelp.upload(descriptFile.getAbsolutePath(), remoteDir);
-        if (result == null || result.startsWith("ERROR:") || result.startsWith(CloudFileHelp.CANCELLED_RESULT)) {
-            throw new IllegalStateException("upload local descript.xml failed: " + result);
-        }
-        if (remotePresent) {
-            try {
-                if (!CloudFileHelp.sameDescriptor(remoteDir, descriptFile)) throw new IllegalStateException("描述文件内容不一致");
-            } catch (Exception e) {
-                throw new IllegalStateException("未确认描述文件已更新，暂不上传 end", e);
-            }
-        }
+        com.suileyan.comm.BackupCompletion.beforeEnd(end, descriptor, remotePresent,
+                () -> CloudFileHelp.sameDescriptor(remoteDir, descriptor), () -> {
+                    if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) return false;
+                    var result = CloudFileHelp.upload(descriptor.getAbsolutePath(), remoteDir);
+                    return result != null && !result.startsWith("ERROR:")
+                            && !result.startsWith(CloudFileHelp.CANCELLED_RESULT);
+                });
     }
 
     /**
@@ -1876,6 +1864,8 @@ public class AIDLHook {
             return;
         }
         try {
+            // 宿主监听器可能是包内可见的匿名类，早期失败通知同样需要放开访问。
+            try { target.setAccessible(true); } catch (SecurityException ignored) {}
             target.invoke(obj, args);
         } catch (Exception e) {
             logError("invokeProgress failed: " + method, e);

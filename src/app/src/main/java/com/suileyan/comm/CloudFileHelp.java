@@ -128,6 +128,7 @@ public class CloudFileHelp {
         var leaseKey = UploadPaths.canonical(localPath);
         UploadLeaseManager.shared().acquire(leaseKey, taskId, UploadConfig.defaults().leaseTtlMillis());
         var committed = false;
+        boolean allowCleanup;
         var uploadError = (UploadError) null;
         try {
             var localFile = new File(localPath);
@@ -145,7 +146,7 @@ public class CloudFileHelp {
                 @Override public void onProgress(String id, long current, long total) {
                     cb.onProgress(id, current, total);
                 }
-                // WebDAV 错误既回调又抛异常。整项结果由租约提交/释放后统一通知。
+                // 整项结果由租约提交/释放后统一通知，忽略协议层的完成通知。
             }, remoteDir, taskId, requestAt)) {
                 return false;
             }
@@ -169,18 +170,15 @@ public class CloudFileHelp {
             return false;
         } finally {
             // 成功 → COMMITTED（此后允许删除本地源文件）；失败/取消 → FAILED（本地源文件一律保留）
-            if (committed) {
-                UploadLeaseManager.shared().commit(leaseKey);
-                if (cb != null) cb.onFinish(taskId, 0, "success");
-            } else {
-                UploadLeaseManager.shared().release(leaseKey, uploadError);
-                if (cb != null && uploadError != null && !BackupCancel.isCancelledFor(requestAt)) {
-                    cb.onFinish(taskId, -1, uploadError.message());
-                }
-            }
+            if (committed) UploadLeaseManager.shared().commit(leaseKey);
+            else UploadLeaseManager.shared().release(leaseKey, uploadError);
+            allowCleanup = BackupCompletion.notifyHost(committed, uploadError == null ? null : uploadError.message(),
+                    () -> BackupCancel.isCancelledFor(requestAt), cb == null ? null : (code, message) -> {
+                        cb.onFinish(taskId, code, message);
+                        return cb.finishDelivered();
+                    });
         }
-        // 完成通知可能触发宿主取消。没有送达时保留本地源文件和历史目录。
-        return cb != null && cb.finishDelivered() && !BackupCancel.isCancelledFor(requestAt);
+        return allowCleanup;
     }
 
     /** 只比较当前目标的描述文件，避免复用上轮或另一个账号的目录缓存。 */

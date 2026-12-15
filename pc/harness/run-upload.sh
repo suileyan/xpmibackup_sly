@@ -17,6 +17,8 @@ echo "静态检查通过：upload 包无 Thread.sleep"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 javac -encoding UTF-8 -d "$OUT" \
+  "$APP_SRC/comm/BackupCompletion.java" \
+  "$PC_WIN/harness/BackupCompletionT.java" \
   "$APP_SRC/cloud/CloudException.java" \
   "$APP_SRC/cloud/RetryPolicy.java" \
   "$APP_SRC/upload/Clock.java" \
@@ -38,3 +40,5 @@ javac -encoding UTF-8 -d "$OUT" \
   "$PC_WIN/harness/UploadReliabilityT.java"
 echo "编译通过"
 java -Dfile.encoding=UTF-8 -cp "$OUT" UploadReliabilityT
+
+java -ea -cp "$OUT" BackupCompletionT
