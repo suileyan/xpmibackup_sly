@@ -1831,6 +1831,7 @@ const indexHTML = `<!DOCTYPE html>
   <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
   <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。重启后自动重新执行此目录未完成的合并任务，关闭自动合并只影响新任务。</p>
   <div id="mergeState" style="overflow-wrap:anywhere" role="status"></div>
+  <div id="mergeWarning" style="overflow-wrap:anywhere" role="alert"></div>
   <progress id="mergeProgress" hidden></progress>
   <div class="row" style="flex-wrap:wrap">
    <button id="scan" onclick="inspectHistory(this)">检查备份</button>
@@ -1867,7 +1868,8 @@ async function toggleMerge(box){
 async function mergeStatus(){
   const label=document.getElementById('mergeState'), bar=document.getElementById('mergeProgress');
   try {
-    const {queued,current,last}=await (await fetch('/api/merge',{cache:'no-store'})).json();
+    const {queued,current,last,spaceWarning}=await (await fetch('/api/merge',{cache:'no-store'})).json();
+    document.getElementById('mergeWarning').textContent=spaceWarning?'最近一次空间不足 · '+spaceWarning:'';
     bar.hidden=!current;bar.max=current?.total||1;bar.value=current?.done||0;
     label.textContent=[current?current.status+' '+current.path+' '+fmtBytes(current.done)+' / '+fmtBytes(current.total):'队列空闲',
       '排队 '+queued,last?last.status+' '+(last.output||last.path)+' '+last.error:''].filter(Boolean).join(' · ');
@@ -1928,7 +1930,7 @@ async function inspectHistory(button){
       }
       for(const name of row.mergeable||[]){
         const btn=document.createElement('button');btn.textContent='合并 '+name;
-        btn.onclick=async()=>{try{await postAction('/api/merge',{dir:row.dir,name});toast('已加入合并队列')}catch(e){toast(e.message)}};
+        btn.onclick=async()=>{try{const res=await postAction('/api/merge',{dir:row.dir,name});toast(await res.text()||'已加入合并队列')}catch(e){toast(e.message)}};
         card.append(btn);
       }
       if(row.issueCount>row.issues.length)card.append('仅显示前 '+row.issues.length+' 个问题');

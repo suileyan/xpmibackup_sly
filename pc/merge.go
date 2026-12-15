@@ -29,6 +29,8 @@ type mergeJob struct {
 type mergeQueue struct {
 	mu            sync.Mutex
 	journalDir    string
+	spaceWarning  string
+	freeSpace     func(string) (uint64, error)
 	loaded        map[string]bool
 	pending       []*mergeJob
 	current, last *mergeJob
@@ -58,7 +60,7 @@ func mergeHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "GET":
 		exports.mu.Lock()
-		data, _ := json.Marshal(map[string]any{"queued": len(exports.pending), "current": exports.current, "last": exports.last})
+		data, _ := json.Marshal(map[string]any{"queued": len(exports.pending), "current": exports.current, "last": exports.last, "spaceWarning": exports.spaceWarning})
 		exports.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write(data)
@@ -68,11 +70,24 @@ func mergeHandler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "无效任务路径", 400)
 			return
 		}
-		if err := exports.submit(davRoot(), filepath.Join(req.Dir, req.Name), r.URL.Path == "/api/verify"); err != nil {
+		root, rel, verify := davRoot(), filepath.Join(req.Dir, req.Name), r.URL.Path == "/api/verify"
+		message := ""
+		if !verify {
+			var err error
+			message, err = exports.estimate(root, rel)
+			if err != nil {
+				http.Error(w, err.Error(), 409)
+				return
+			}
+		}
+		if err := exports.submit(root, rel, verify); err != nil {
 			http.Error(w, err.Error(), 409)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
+		if message != "" {
+			_, _ = io.WriteString(w, message)
+		}
 	default:
 		http.Error(w, "method not allowed", 405)
 	}
@@ -159,6 +174,10 @@ func (q *mergeQueue) run() {
 			}
 			if errors.Is(err, errOutputConflict) {
 				j.Status = "副本冲突"
+			}
+			if errors.Is(err, errMergeSpace) {
+				j.Status = "空间不足"
+				q.spaceWarning = j.Output + " · " + err.Error()
 			}
 			j.Error = err.Error()
 		} else if j.VerifyOnly {
@@ -298,12 +317,8 @@ func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
 		} else if !os.IsNotExist(err) {
 			return err
 		}
-		free, err := freeSpaceAt(dst)
-		if err != nil {
+		if _, err = q.checkSpace(dst, m.Size, 0); err != nil {
 			return err
-		}
-		if free < uint64(m.Size) {
-			return fmt.Errorf("合并需要 %s，剩余 %s", human(m.Size), human(int64(free)))
 		}
 	}
 	progress(status, 0, m.Size)
@@ -340,13 +355,14 @@ func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
 	}
 	buf := make([]byte, 1<<20)
 	var done int64
+	guard := &mergeWriter{file: f, queue: q, dst: dst, size: m.Size}
 	for i, st := range info {
-		var out io.Writer = f
+		var out io.Writer = guard
 		hash := sha256.New()
 		if verifyOnly {
 			out = hash
 		} else if len(m.Checksums) > 0 {
-			out = io.MultiWriter(f, hash)
+			out = io.MultiWriter(guard, hash)
 		}
 		in, err := os.Open(part(i))
 		if err != nil {
