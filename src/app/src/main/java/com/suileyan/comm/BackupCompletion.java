@@ -31,7 +31,11 @@ public final class BackupCompletion {
 
     // 小米 DFS 的 204 是远端磁盘错误。NAS 服务会直接处理此错误，通用 -1 则会重新提交上传。
     public static int hostFailureCode(Throwable cause) {
-        return RetryPolicy.insufficientStorage(cause) ? 204 : -1;
+        int status = RetryPolicy.failedPutStatus(cause);
+        if (status == 507) return 204;
+        // PUT 已经按策略重试完毕。DFS 的服务不可用回调使小米暂停并允许用户重试。
+        // 具体 HTTP 原因保留在消息和日志中。非 WebDAV 错误沿用原有处理。
+        return status >= 400 && status < 600 ? -10003 : -1;
     }
 
     /** 租约状态已更新。只有成功通知送达且宿主未取消时才允许后续清理。 */

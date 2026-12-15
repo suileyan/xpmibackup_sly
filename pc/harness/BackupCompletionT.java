@@ -71,6 +71,19 @@ public class BackupCompletionT {
             events.clear();
         }
         assert BackupCompletion.hostFailureCode(new Exception("file HTTP 507")) == -1;
+        for (int status : new int[]{403, 404, 409, 500}) {
+            calls.set(0);
+            try {
+                RetryPolicy.webdavPut(cancelled::get, () -> { calls.incrementAndGet(); return status; });
+                throw new AssertionError(status);
+            } catch (CloudException e) {
+                assert calls.get() == (status == 500 ? 4 : 1);
+                var part = new UploadException(UploadErrorMapper.classify(e, "task", "app.bak", 3), e);
+                assert !BackupCompletion.notifyHost(false, part.getMessage(), part, cancelled::get, cb);
+                assert events.equals(java.util.List.of(-10003)) : events;
+                events.clear();
+            }
+        }
         assert BackupCompletion.notifyHost(true, null, null, cancelled::get, cb);
         assert !BackupCompletion.notifyHost(false, "failed", null, cancelled::get, cb);
         assert !BackupCompletion.notifyHost(true, null, null, cancelled::get, null);
