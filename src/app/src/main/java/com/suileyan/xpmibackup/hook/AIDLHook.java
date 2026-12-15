@@ -682,7 +682,6 @@ public class AIDLHook {
      */
     private void runMockDownload(String taskId, String aidlPath, long startPos, int flags, ParcelFileDescriptor pfd, Object listener, XC_LoadPackage.LoadPackageParam lpparam) {
         try {
-            BackupHook.clearActiveBackupDirs();
             keepDfsConnected(lpparam);
             notifyProgressStart(listener, taskId);
             downloadViaFd(aidlPath, pfd, taskId, startPos, listener);
@@ -1152,10 +1151,9 @@ public class AIDLHook {
         var sourceFile = localFile; // 宿主写好的原始备份文件；auto_delete_local 成功后删除此文件
         // 极少数情况（aidlPath 与 fd 反查都拿不到 AllBackupTemp 下的真实文件）才需要落盘兜底
         var copiedTempFile = localFile == null
-                ? LocalBackupFileHelp.createUploadTempFile(aidlPath, fileName)
+                ? LocalBackupFileHelp.createUploadTempFile(fileName)
                 : null;
         try {
-            BackupHook.recordActiveBackupDir(remoteDir);
             notifyProgressStart(listener, taskId);
             if (localFile == null) {
                 copiedTempFile.getParentFile().mkdirs();
@@ -1177,10 +1175,15 @@ public class AIDLHook {
                     + " hostDenom=" + (scale != null ? scale[0] + (scale[1] != 0 ? "(special)" : "") : "n/a")
                     + " listener=" + (listener == null ? "null" : listener.getClass().getName())
                     + " item=" + BackupHook.describeNasTaskItem(hostClassLoader, taskId));
+            // 补传失败必须先报告错误，避免远端出现已经结束的假象。
+            if (isBackupEndFile(fileName) && !com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
+                uploadLocalDescriptorIfPresent(localFile.getParentFile(), remoteDir);
+            }
             // 返回 false = 失败或被取消：绝不能继续走"成功"分支（原实现在这里静默失败，
             // 导致取消/失败后仍把本地源文件删掉）
             var uploaded = CloudFileHelp.uploadWithProgress(
-                    localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt);
+                    localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt,
+                    "descript.xml".equals(fileName) ? () -> DESCRIPTOR_UPLOADED_DIRS.add(remoteDir) : null);
             if (!uploaded) {
                 // 上传失败/取消：打印结构化错误（taskId/filePath/partIndex/cause/retryable），本地源文件一律保留
                 var uploadErr = com.suileyan.upload.UploadLeaseManager.shared()
@@ -1190,16 +1193,9 @@ public class AIDLHook {
                 return;
             }
             if (isBackupEndFile(fileName)) {
-                uploadLocalDescriptorIfPresent(localFile.getParentFile(), remoteDir);
+                DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir);
                 CloudFileHelp.cleanupOldBackups();
-                BackupHook.clearActiveBackupDirs();
-            } else {
-                if ("descript.xml".equals(fileName)) {
-                    // 宿主自己已经传过 descript.xml（正常备份流程都会传）→ 记下来，
-                    // end 标记到达时不必再补传（补传会命中 139 的 exist=true 而报假错误）
-                    DESCRIPTOR_UPLOADED_DIRS.add(remoteDir);
-                }
-                // 上传成功 → 按开关自动删除本地源文件（0 字节 end 标记与 descript 独立处理）
+            } else if (!"descript.xml".equals(fileName)) {
                 deleteLocalSourceAfterUpload(sourceFile);
             }
             // 诊断：记录本地备份目录此刻还剩什么。
@@ -1210,7 +1206,7 @@ public class AIDLHook {
         } finally {
             if (copiedTempFile != null) {
                 deleteTempFile(copiedTempFile);
-                LocalBackupFileHelp.deleteEmptyDirsUntilTempRoot(copiedTempFile.getParentFile());
+                copiedTempFile.getParentFile().delete(); // 仅回收本次 FD 副本的独立空目录
             }
         }
     }
@@ -1266,18 +1262,20 @@ public class AIDLHook {
         if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
             return;
         }
-        if (DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir)) {
+        if (DESCRIPTOR_UPLOADED_DIRS.contains(remoteDir)) {
             LogHelp.i(TAG, "宿主已上传 descript.xml，跳过补传: " + remoteDir);
             return;
         }
         var descriptFile = new File(backupDir, "descript.xml");
         if (!descriptFile.exists() || !descriptFile.isFile()) {
+            LogHelp.w(TAG, "收到 end 时未找到可补传的描述文件: " + descriptFile);
             return;
         }
         var result = CloudFileHelp.upload(descriptFile.getAbsolutePath(), remoteDir);
-        if (result != null && result.startsWith("ERROR:")) {
-            logError("upload local descript.xml failed", new IllegalStateException(result));
+        if (result == null || result.startsWith("ERROR:") || result.startsWith(CloudFileHelp.CANCELLED_RESULT)) {
+            throw new IllegalStateException("upload local descript.xml failed: " + result);
         }
+        DESCRIPTOR_UPLOADED_DIRS.add(remoteDir);
     }
 
     /**
@@ -1378,7 +1376,7 @@ public class AIDLHook {
     /**
      * 上传成功后自动删除本地源文件（auto_delete_local=on 时）。
      * 仅删除宿主 w1 传进来的原始备份文件（resolveUploadFile 命中的 /sdcard/MIUI/backup/AllBackupTemp/… 下文件），
-     * 并顺手清空 AllBackupTemp 对应目录；copiedTempFile 副本仍由 finally 块统一删除，此处不重复。
+     * 保留宿主目录供后续生成描述文件和 end。
      * 0 字节 "end" 标记与 descript.xml 走独立路径，不经此处。
      *
      * <p>删除前先过 {@link com.suileyan.upload.DeleteGuard}：若该文件仍有在途上传租约（或上传失败未提交），
@@ -1399,7 +1397,7 @@ public class AIDLHook {
             return decision;
         }
         com.suileyan.comm.LocalBackupFileHelp.deleteFile(sourceFile);
-        com.suileyan.comm.LocalBackupFileHelp.deleteEmptyDirsUntilTempRoot(sourceFile.getParentFile());
+        if (sourceFile.exists()) return decision;
         // 删除成功：回收该路径的租约条目，避免内存无界增长
         com.suileyan.upload.UploadLeaseManager.shared().clear(
                 com.suileyan.upload.UploadPaths.canonical(sourceFile));

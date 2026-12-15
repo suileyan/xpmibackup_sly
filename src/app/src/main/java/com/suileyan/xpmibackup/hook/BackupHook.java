@@ -8,7 +8,6 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.os.Bundle;
 import android.view.View;
-import com.suileyan.comm.CloudFileHelp;
 import com.suileyan.comm.LogHelp;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -16,10 +15,7 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.WeakHashMap;
 
 /**
@@ -31,10 +27,6 @@ public class BackupHook {
     private static final int NOTIFICATION_ID_FINISH = 2131886135;
     private static final int NOTIFICATION_ID_SUSPEND = 2131886137;
     private static final ThreadLocal<Boolean> closingProgressPage = ThreadLocal.withInitial(() -> Boolean.FALSE);
-    private static final Set<String> activeBackupDirs = Collections.synchronizedSet(new LinkedHashSet<>());
-    private static volatile boolean activeBackupInProgress;
-    /** 保护 activeBackupInProgress + activeBackupDirs 的复合操作（HIGH-14） */
-    private static final Object BACKUP_DIR_LOCK = new Object();
     private static final WeakHashMap<Object, Object> nasRecyclerViews = new WeakHashMap<>();
 
     /**
@@ -515,7 +507,7 @@ public class BackupHook {
     }
 
     /**
-     * Hook NAS取消入口，备份中途取消时清理已经写到云端的半成品目录
+     * Hook NAS 取消入口，保留远端数据供检查。
      */
     private void hookNasAbort(XC_LoadPackage.LoadPackageParam lpparam) {
         try {
@@ -544,17 +536,15 @@ public class BackupHook {
     }
 
     /**
-     * 对无参数取消方法安装前置清理逻辑
+     * 对无参数取消方法安装取消信号。
      */
     private void hookNoArgMethod(Class<?> clazz, String methodName) {
         try {
             XposedHelpers.findAndHookMethod(clazz, methodName, new XC_MethodHook() {
-                /**
-                 * 原备份取消逻辑执行前先删除云端半成品，避免任务ID映射随后被清空
-                 */
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    cleanupActiveBackupDirsAsync();
+                    com.suileyan.comm.BackupCancel.markCancelled();
+                    LogHelp.i(TAG, "备份取消，保留已上传数据");
                 }
             });
         } catch (Throwable ignored) {}
@@ -605,73 +595,6 @@ public class BackupHook {
             invokeNasItemTaskStart(service, packageName, feature);
         } catch (Throwable e) {
             logError("BackupHook: notify NAS item task start failed", e);
-        }
-    }
-
-    /**
-     * 记录本次备份已经创建或即将创建的云端目录，取消时用于清理残留
-     * 复合操作（置标志 + 加入集合）在锁内完成，避免与清理流程竞态（HIGH-14）
-     */
-    public static void recordActiveBackupDir(String remoteDir) {
-        if (remoteDir == null || remoteDir.isEmpty()) {
-            return;
-        }
-        synchronized (BACKUP_DIR_LOCK) {
-            activeBackupInProgress = true;
-            activeBackupDirs.add(remoteDir);
-        }
-    }
-
-    /**
-     * 正常完成后清空取消清理队列，避免后续误删已经成功的备份
-     */
-    public static void clearActiveBackupDirs() {
-        synchronized (BACKUP_DIR_LOCK) {
-            activeBackupInProgress = false;
-            activeBackupDirs.clear();
-        }
-    }
-
-    /**
-     * 异步删除本次备份已经上传到云端的半成品目录
-     * check-then-clear 在锁内原子完成，防止误清正在进行的备份目录（HIGH-14）
-     */
-    private static void cleanupActiveBackupDirsAsync() {
-        // 先给上传链路打取消标记，再删云端残留：宿主的取消只收它自己的任务，
-        // 本模块在途/排队的上传不会自己停（实测取消后仍继续传了二十多片分片）
-        com.suileyan.comm.BackupCancel.markCancelled();
-        Set<String> dirs;
-        synchronized (BACKUP_DIR_LOCK) {
-            if (!activeBackupInProgress) {
-                return;
-            }
-            dirs = snapshotActiveBackupDirs();
-            if (dirs.isEmpty()) {
-                activeBackupInProgress = false;
-                return;
-            }
-            activeBackupInProgress = false;
-            activeBackupDirs.clear();
-        }
-        runAsync("cleanup-backup", new Runnable() {
-            /**
-             * 在后台执行云端删除，避免阻塞小米备份自己的取消流程
-             */
-            @Override
-            public void run() {
-                for (var dir : dirs) {
-                    CloudFileHelp.deleteRemoteDir(dir);
-                }
-            }
-        });
-    }
-
-    /**
-     * 拷贝当前待清理目录集合，避免删除时持有集合锁
-     */
-    private static Set<String> snapshotActiveBackupDirs() {
-        synchronized (activeBackupDirs) {
-            return new LinkedHashSet<>(activeBackupDirs);
         }
     }
 

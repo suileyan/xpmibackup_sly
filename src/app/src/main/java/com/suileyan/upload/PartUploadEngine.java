@@ -70,10 +70,10 @@ public final class PartUploadEngine implements AutoCloseable {
     /**
      * 提交一个分片任务（含背压等待 + 取消感知）。
      *
-     * @return true 已提交；false 表示已取消 / 被中断（调用方应停止切分，并自行删除该分片文件）
+     * @return false 表示未提交，调用方检查 throwIfFailed() 并回收未提交的文件。
      */
     public boolean submit(PartTask task, PartUploader uploader, CancelSignal cancel, PartDoneSink done) {
-        if (stopped || task == null || uploader == null) {
+        if (shouldStop(cancel) || task == null || uploader == null) {
             return false;
         }
         if (!acquireSlot(cancel)) {
@@ -81,10 +81,11 @@ public final class PartUploadEngine implements AutoCloseable {
         }
         var submitted = false;
         try {
+            if (shouldStop(cancel)) return false;
             futures.add(executor.submit(() -> {
                 try {
                     // 排队期间备份被取消：直接放弃这一片
-                    if (cancel != null && cancel.isCancelled()) {
+                    if (shouldStop(cancel)) {
                         return;
                     }
                     uploader.upload(task);
@@ -111,14 +112,40 @@ public final class PartUploadEngine implements AutoCloseable {
         }
     }
 
-    /** 等待全部分片完成；任一失败则停止其余任务并抛出结构化错误 */
+    private boolean shouldStop(CancelSignal cancel) {
+        return stopped || firstError.get() != null || (cancel != null && cancel.isCancelled());
+    }
+
+    public void throwIfFailed() throws UploadException {
+        var error = firstError.get();
+        if (error != null) throw error;
+    }
+
     public void awaitAll() throws UploadException {
+        awaitAll(null);
+    }
+
+    /** 前一片阻塞时也能发现后续分片的失败和会话取消。 */
+    public boolean awaitAll(CancelSignal cancel) throws UploadException {
         try {
             for (var f : futures) {
-                f.get();
+                while (true) {
+                    throwIfFailed();
+                    if (cancel != null && cancel.isCancelled()) return false;
+                    try {
+                        f.get(BACKPRESSURE_POLL_MILLIS, TimeUnit.MILLISECONDS);
+                        break;
+                    } catch (java.util.concurrent.TimeoutException waiting) {
+                        // 继续检查首错和取消信号
+                    }
+                }
             }
-        } catch (Exception e) {
-            stopAndAwait();
+            throwIfFailed();
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw firstErrorOr(e);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.CancellationException e) {
             throw firstErrorOr(e);
         }
     }
@@ -127,16 +154,17 @@ public final class PartUploadEngine implements AutoCloseable {
      * 取消全部在途分片任务并等待其真正结束——**删除分片文件之前必须调用**。
      * 幂等：重复调用安全。
      */
-    public void stopAndAwait() {
+    public boolean stopAndAwait() {
         stopped = true;
         for (var f : futures) {
             f.cancel(true);
         }
         try {
             executor.shutdownNow();
-            executor.awaitTermination(config.partStopWaitSeconds(), TimeUnit.SECONDS);
+            return executor.awaitTermination(config.partStopWaitSeconds(), TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+            return executor.isTerminated();
         }
     }
 
@@ -148,7 +176,7 @@ public final class PartUploadEngine implements AutoCloseable {
     private boolean acquireSlot(CancelSignal cancel) {
         try {
             while (!inFlight.tryAcquire(BACKPRESSURE_POLL_MILLIS, TimeUnit.MILLISECONDS)) {
-                if (cancel != null && cancel.isCancelled()) {
+                if (shouldStop(cancel)) {
                     return false;
                 }
             }

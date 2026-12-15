@@ -3,6 +3,8 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -68,5 +70,19 @@ func TestPUTInsufficientStorage(t *testing.T) {
 	davHandler(rec, req, c)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("未知长度 PUT 应返回 201，实际 %d", rec.Code)
+	}
+
+	// 短写不能覆盖旧文件，空的 end 标记则必须能提交。
+	if rec := doPUT("/dav/ok.bin", 5, "xx"); rec.Code != 500 {
+		t.Fatal(rec.Code)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "ok.bin")); err != nil || string(data) != "hello" {
+		t.Fatal(err, string(data))
+	}
+	if rec := doPUT("/dav/session/end", 0, ""); rec.Code != 201 {
+		t.Fatal(rec.Code)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "session", "end")); err != nil || info.Size() != 0 {
+		t.Fatal(err)
 	}
 }

@@ -89,6 +89,9 @@ public class UploadReliabilityT {
         testConfigClamp();
         testConfigBudget();
         testLeaseExpiry();
+        testFailFast();
+        testLargeSchedule();
+        testRestore();
 
         System.out.println();
         System.out.println("通过 " + passed + " / 失败 " + failed);
@@ -247,5 +250,73 @@ public class UploadReliabilityT {
         check("租约过期 → 决策不再是 BLOCKED",
                 guard.check(path) != DeleteDecision.DELETE_BLOCKED_BY_UPLOAD, String.valueOf(guard.check(path)));
         leases.clear(path);
+    }
+
+    static void testLargeSchedule() throws Exception {
+        var bytes = new java.util.concurrent.atomic.AtomicLong();
+        try (var engine = new PartUploadEngine(UploadConfig.of(4), "700GiB", "source")) {
+            for (int i = 0; i < 11200; i++) {
+                if (!engine.submit(new PartTask(i, new File("part" + i), 64L << 20),
+                        task -> bytes.addAndGet(task.size()), null, null)) throw new AssertionError(i);
+            }
+            engine.awaitAll();
+            check("11200 parts, 64-bit total", bytes.get() == (700L << 30));
+        }
+    }
+
+    static void testFailFast() throws Exception {
+        var engine = new PartUploadEngine(UploadConfig.of(2), "first-error", "source");
+        var blocked = new java.util.concurrent.CountDownLatch(1);
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        try {
+            engine.submit(new PartTask(0, new File("a"), 1), task -> {
+                entered.countDown();
+                if (!blocked.await(5, java.util.concurrent.TimeUnit.SECONDS)) blocked.countDown();
+            }, null, null);
+            check("worker started", entered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            engine.submit(new PartTask(1, new File("b"), 1), task -> {
+                throw new java.io.IOException("disk full");
+            }, null, null);
+            try {
+                engine.awaitAll();
+                check("expected failure", false);
+            } catch (UploadException e) {
+                check("later error bypasses blocked part", e.error().partIndex() == 1 && blocked.getCount() == 1
+                        && entered.getCount() == 0);
+                check("no more submissions", !engine.submit(new PartTask(2, new File("c"), 1), t -> {}, null, null));
+            }
+        } finally {
+            check("workers stopped", engine.stopAndAwait());
+            blocked.countDown();
+        }
+        var cancelled = new PartUploadEngine(UploadConfig.of(1), "cancel", "source");
+        try {
+            cancelled.submit(new PartTask(0, new File("a"), 1), t -> {}, null, null);
+            check("cancel during await", !cancelled.awaitAll(() -> true));
+        } finally {
+            cancelled.stopAndAwait();
+        }
+    }
+
+    static void testRestore() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory("restore").toFile();
+        var out = new java.io.ByteArrayOutputStream();
+        var second = new java.util.concurrent.CountDownLatch(1);
+        var peak = new AtomicInteger();
+        com.suileyan.upload.PartRestore.merge(dir, out, 10, 19, 2, (idx, file) -> {
+            peak.accumulateAndGet(dir.list().length, Math::max);
+            if (idx == 0 && !second.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new java.io.IOException();
+            java.nio.file.Files.writeString(file.toPath(), String.valueOf(idx).repeat(idx == 9 ? 1 : 2));
+            if (idx == 1) second.countDown();
+        });
+        check("ordered merge", out.toString().equals("0011223344556677889"));
+        check("bounded temp files", peak.get() <= 3 && dir.list().length == 0);
+        try {
+            com.suileyan.upload.PartRestore.merge(dir, out, 1, 2, 2, (idx, file) -> {});
+            check("short part must fail", false);
+        } catch (java.io.IOException expected) {
+            check("reject short part", expected.getMessage().contains("invalid part length"));
+        }
+        dir.delete();
     }
 }

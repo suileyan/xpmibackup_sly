@@ -410,13 +410,17 @@ public class WebdavFileHelp {
                 throw new java.io.IOException("WebDAV upload failed: " + e.getMessage()
                         + (netHint == null ? "" : "（" + netHint + "）"), e);
             }
-        } else if (code >= 500 || code == 409 || code == 405) {
-            // 5xx/409/405 在 NAS 上极常见：同名文件已存在（上次中断的残留分片）时，
-            // 飞牛等实现不返回 4xx 而是直接 500；也有服务端瞬时错误。先删远端同名文件再重传一次。
-            LogHelp.w(TAG, "WebDAV backup upload failed http=" + code + "，删除远端同名文件后重试一次: " + remotePath);
-            try {
-                deleteFile(remotePath);
-            } catch (Exception ignored) {
+        } else if (code != 507 && (code >= 500 || code == 409 || code == 405)) {
+            // 配对电脑通过 rename 原子覆盖，删除旧文件会丢失上次成功的数据。
+            var paired = ConfigHelp.getString("pc_paired_addr", "");
+            var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
+            LogHelp.w(TAG, "WebDAV PUT HTTP " + code + " retry pc=" + pc + " path=" + remotePath);
+            if (!pc) {
+                // 部分 NAS 需要删除同名残片才能重新 PUT。
+                try {
+                    deleteFile(remotePath);
+                } catch (Exception ignored) {
+                }
             }
             code = putOnce(localPath, fileSize, cb, taskId, remotePath);
         }

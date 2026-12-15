@@ -28,48 +28,20 @@ public final class LocalBackupFileHelp {
         return localBackupFile(readFdPath(pfd));
     }
 
-    /**
-     * 按备份数据相对路径创建本地上传临时文件
-     */
-    public static File createUploadTempFile(String aidlPath, String fallbackFileName) {
-        var relativePath = localBackupRelativePath(aidlPath);
-        if (relativePath.isEmpty()) {
-            relativePath = fallbackFileName == null || fallbackFileName.isEmpty() ? "upload.tmp" : fallbackFileName;
-        }
-        return new File(TEMP_BACKUP_ROOT, relativePath);
+    /** 每个任务使用独立目录，重试不会覆盖旧线程仍在读取的文件。 */
+    public static File createUploadDir() throws java.io.IOException {
+        var dir = new File(new File(TEMP_BACKUP_ROOT, "miback"), java.util.UUID.randomUUID().toString());
+        if (!dir.mkdirs()) throw new java.io.IOException("create upload dir failed: " + dir);
+        return dir;
     }
 
-    /**
-     * 从叶子目录开始清理空目录，最多清理到AllBackupTemp
-     */
-    public static void deleteEmptyDirsUntilTempRoot(File dir) {
-        if (dir == null) {
-            return;
+    public static File createUploadTempFile(String fileName) throws java.io.IOException {
+        if (fileName == null || fileName.isEmpty() || ".".equals(fileName) || "..".equals(fileName)
+                || !fileName.equals(new File(fileName).getName())) {
+            throw new java.io.IOException("invalid upload filename");
         }
-        var root = new File(TEMP_BACKUP_ROOT);
-        var current = dir;
-        var rootPath = root.getAbsolutePath();
-        while (current != null && current.exists() && current.isDirectory()) {
-            var currentPath = current.getAbsolutePath();
-            if (currentPath.equals(rootPath) || !currentPath.startsWith(rootPath)) {
-                return;
-            }
-            var children = current.list();
-            if (children == null || children.length > 0) {
-                return;
-            }
-            if (!current.delete()) {
-                logError("delete temp dir failed", new IllegalStateException(current.getAbsolutePath()));
-                return;
-            }
-            current = current.getParentFile();
-        }
+        return new File(createUploadDir(), fileName);
     }
-
-    /**
-     * 单文件删除（不存在静默跳过；删除失败记 error 日志）。
-     * 与 {@link #deleteEmptyDirsUntilTempRoot} 配合可先删文件再清空目录。
-     */
     public static void deleteFile(File file) {
         if (file == null) {
             return;
@@ -120,52 +92,6 @@ public final class LocalBackupFileHelp {
             logError("check local backup path failed", e);
             return false;
         }
-    }
-
-    /**
-     * 从本地AllBackupTemp路径中得到相对路径
-     */
-    private static String localBackupRelativePath(String sourcePath) {
-        if (sourcePath == null || sourcePath.isEmpty()) {
-            return "";
-        }
-        var path = trimLeadingSlash(sourcePath.replace('\\', '/'));
-        var root = trimLeadingSlash(TEMP_BACKUP_ROOT.replace('\\', '/'));
-        if (!path.startsWith(root)) {
-            return "";
-        }
-        return cleanPathSegments(trimLeadingSlash(path.substring(root.length())));
-    }
-
-    /**
-     * 移除路径里的空段和父级跳转
-     */
-    private static String cleanPathSegments(String path) {
-        if (path == null || path.isEmpty()) {
-            return "";
-        }
-        var cleaned = new StringBuilder();
-        for (var segment : path.split("/")) {
-            if (segment == null || segment.isEmpty() || ".".equals(segment) || "..".equals(segment)
-                || ".AllBackup".equals(segment) || ".AppBackup".equals(segment)) {
-                continue;
-            }
-            if (cleaned.length() > 0) {
-                cleaned.append("/");
-            }
-            cleaned.append(segment);
-        }
-        return cleaned.toString();
-    }
-
-    /**
-     * 移除路径开头的分隔符
-     */
-    private static String trimLeadingSlash(String path) {
-        while (path.startsWith("/")) {
-            path = path.substring(1);
-        }
-        return path;
     }
 
     /**

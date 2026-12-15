@@ -128,3 +128,9 @@ GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/mibackpc.exe .
 
 产物固定输出到 `dist/`（`pc/dist/` 已在 `.gitignore` 中，**仓库不落二进制**）；
 运行时生成的 `mibackpc.json` 与默认 `mibackups/` 也在 `dist/` 旁。
+
+## 大文件存储和排查
+
+开启切片后，电脑保留 .part 分片和 .mibak.json 清单，手机恢复时按顺序合并。清单表示单个文件上传完成，整次备份的 end 由手机发送。遇到进度停滞时，请保留备份目录，检查最后的 PUT、清单、descript.xml 和 end，避免手动补写结束标记。
+
+程序在可执行文件旁的 logs/mibackpc.log 追加日志，达到 16 MiB 后轮转，保留上一卷 .1。无法写入时降级为控制台和最近 300 条内存日志。日志包含设备、地址和文件路径，分享前请脱敏。

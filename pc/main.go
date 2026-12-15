@@ -311,6 +311,12 @@ func logf(format string, a ...any) {
 	if len(logBuf) > logMax {
 		logBuf = logBuf[len(logBuf)-logMax:]
 	}
+	if diskLog != nil {
+		if err := diskLog.write(time.Now().Format("2006-01-02 ") + line); err != nil {
+			fmt.Fprintln(os.Stderr, "日志无法写入，后续仅保留控制台和内存日志", err)
+			diskLog = nil
+		}
+	}
 	logMu.Unlock()
 	fmt.Println(line)
 }
@@ -555,6 +561,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			w.WriteHeader(http.StatusMethodNotAllowed) // 客户端 mkdir 逐级吞掉该错误
 			return
 		}
+		logf("MKCOL FAIL %s (%v)", rel, err)
 		if err := os.MkdirAll(local, 0o755); err != nil {
 			http.Error(w, "409 Conflict", http.StatusConflict)
 			return
@@ -569,6 +576,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			return
 		}
 		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
+			logf("PUT  FAIL mkdir %s (%v)", rel, err)
 			http.Error(w, "409 Conflict", http.StatusConflict)
 			return
 		}
@@ -587,6 +595,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		tmp := fmt.Sprintf("%s.mibackpart.%d.%d", local, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
 		f, err := os.Create(tmp)
 		if err != nil {
+			logf("PUT  FAIL create %s (%v)", rel, err)
 			http.Error(w, "403 Forbidden", http.StatusForbidden)
 			return
 		}
@@ -595,6 +604,9 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		live.registerPUT(connKey, rel, r.ContentLength)
 		n, copyErr := copyReporting(f, r.Body, connKey, http.NewResponseController(w))
 		closeErr := f.Close()
+		if copyErr == nil && r.ContentLength >= 0 && n != r.ContentLength {
+			copyErr = fmt.Errorf("incomplete body: got %d, want %d", n, r.ContentLength)
+		}
 		if copyErr == nil {
 			copyErr = closeErr
 		}
@@ -1844,6 +1856,7 @@ func main() {
 	root := flag.String("root", "", "备份落地目录（默认取配置文件，首次为 exe 同级 mibackups）")
 	noBrowser := flag.Bool("no-browser", false, "不自动打开控制页")
 	flag.Parse()
+	diskLog = &transferLog{path: filepath.Join(filepath.Dir(configPath()), "logs", "mibackpc.log"), limit: 16 << 20}
 
 	c := loadConfig()
 	if *port != 0 {

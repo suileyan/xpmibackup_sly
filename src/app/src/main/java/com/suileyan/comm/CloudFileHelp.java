@@ -117,6 +117,12 @@ public class CloudFileHelp {
      */
     public static boolean uploadWithProgress(String localPath, Object progressListener, String remoteDir,
                                              String taskId, long requestAt) {
+        return uploadWithProgress(localPath, progressListener, remoteDir, taskId, requestAt, null);
+    }
+
+    /** 在宿主收到成功回调前登记元数据，避免下一项 end 立即触发重复补传。 */
+    public static boolean uploadWithProgress(String localPath, Object progressListener, String remoteDir,
+                                             String taskId, long requestAt, Runnable onCommitted) {
         if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
             LogHelp.i(TAG, "upload skipped (backup cancelled): " + localPath);
             return false;
@@ -139,10 +145,16 @@ public class CloudFileHelp {
                 if (result != null && result.startsWith(CANCELLED_RESULT)) {
                     return false; // 中途被取消：不报完成，也不当成功
                 }
-                if (cb != null) cb.onFinish(taskId, 0, "success");
-            } else if (!uploadSingleWithProgress(localPath, cb, remoteDir, taskId, requestAt)) {
+            } else if (!uploadSingleWithProgress(localPath, cb == null ? null : new ProgressCallback() {
+                @Override public void onStart(String id) { cb.onStart(id); }
+                @Override public void onProgress(String id, long current, long total) {
+                    cb.onProgress(id, current, total);
+                }
+                // WebDAV 错误既回调又抛异常。整项结果由租约提交/释放后统一通知。
+            }, remoteDir, taskId, requestAt)) {
                 return false;
             }
+            if (BackupCancel.isCancelledFor(requestAt)) return false;
             committed = true;
             return true;
         } catch (UploadException ue) {
@@ -152,7 +164,6 @@ public class CloudFileHelp {
                 return false;
             }
             logError("uploadWithProgress failed [type=" + currentType() + "]", ue);
-            if (cb != null) cb.onFinish(taskId, -1, ue.error().message());
             return false;
         } catch (Exception e) {
             uploadError = UploadErrorMapper.classify(e, taskId, leaseKey, -1);
@@ -161,14 +172,18 @@ public class CloudFileHelp {
                 return false;
             }
             logError("uploadWithProgress failed [type=" + currentType() + "]", e);
-            if (cb != null) cb.onFinish(taskId, -1, safeMsg(e));
             return false;
         } finally {
             // 成功 → COMMITTED（此后允许删除本地源文件）；失败/取消 → FAILED（本地源文件一律保留）
             if (committed) {
                 UploadLeaseManager.shared().commit(leaseKey);
+                if (onCommitted != null) onCommitted.run();
+                if (cb != null) cb.onFinish(taskId, 0, "success");
             } else {
                 UploadLeaseManager.shared().release(leaseKey, uploadError);
+                if (cb != null && uploadError != null && !BackupCancel.isCancelledFor(requestAt)) {
+                    cb.onFinish(taskId, -1, uploadError.message());
+                }
             }
         }
     }
@@ -428,14 +443,14 @@ public class CloudFileHelp {
 
     /**
      * 通用切片上传：Cloud层生成part和manifest，底层协议只负责上传普通文件
-     * 任一分片失败时清理已上传的远端分片与 manifest，避免下次重试把旧分片当有效数据（HIGH-11）
+     * 上传失败保留已传分片，只有全片成功才提交清单。
      */
     private static String uploadChunked(File localFile, String remoteDir, ProgressCallback cb, String taskId) throws Exception {
         return uploadChunked(localFile, remoteDir, cb, taskId, android.os.SystemClock.elapsedRealtime());
     }
 
     /**
-     * 带取消除检查的分片上传。
+     * 带取消检查的分片上传。
      *
      * 宿主的取消只会收掉它自己的任务，这里必须自己看取消标记，否则取消后仍会把剩余分片
      * 全部传完（实测微信 8.75GB 取消后继续传了二十多片，直到云端目录被删、PUT 报 500）。
@@ -456,13 +471,20 @@ public class CloudFileHelp {
         var fileSize = localFile.length();
         var chunkSize = chunkSizeBytes(currentProvider());
         var totalParts = Math.max(1L, (fileSize + chunkSize - 1L) / chunkSize);
-        var remotePath = remotePath(remoteDir, localFile.getName());
-        // 分片落盘到模块自己的目录，不写宿主 AllBackupTemp 数据目录：
-        // 宿主在项结束后会清空自己的目录，分片写在那里会被连带清掉；独立目录也便于异常中断后清理残留
-        var tempDir = chunkTempDir();
-        if (!tempDir.exists() && !tempDir.mkdirs() && !tempDir.exists()) {
-            throw new java.io.IOException("create chunk temp dir failed: " + tempDir.getAbsolutePath());
+        if (totalParts > MAX_CHUNK_PARTS || fileSize > MAX_CHUNK_FILE_SIZE) {
+            throw new java.io.IOException("超出恢复上限，请增大切片或关闭切片: parts=" + totalParts + " size=" + fileSize);
         }
+        var tempDir = LocalBackupFileHelp.createUploadDir();
+        try {
+            return uploadParts(localFile, remoteDir, cb, taskId, requestAt, tempDir, fileSize, chunkSize, totalParts);
+        } finally {
+            tempDir.delete(); // 非空时保留，避免触碰超时仍在读取的分片
+        }
+    }
+
+    private static String uploadParts(File localFile, String remoteDir, ProgressCallback cb, String taskId,
+                                      long requestAt, File tempDir, long fileSize, long chunkSize, long totalParts) throws Exception {
+        var remotePath = remotePath(remoteDir, localFile.getName());
         var buffer = new byte[BUFFER_SIZE];
         var totalWritten = 0L;
 
@@ -473,12 +495,11 @@ public class CloudFileHelp {
         // 传入 chunkSize 让引擎用 1GB 预算反推并发：配置成「并发 32 × 切片 500MB」时会被折到 2，避免 17GB 临时分片。
         var uploadConfig = UploadConfig.of(ConfigHelp.uploadMaxConcurrentParts(), chunkSize);
         var engine = new PartUploadEngine(uploadConfig, taskId, localFile.getAbsolutePath());
-        // 本轮切出的分片文件清单：分片任务被 cancel 时它自己的 finally 不会执行，
-        // 必须靠这份清单兜底删除（否则失败后会在盘上留下排队中的整批分片）
-        var partFiles = new java.util.ArrayList<File>();
+        var finished = false;
         var uploaded = new java.util.concurrent.atomic.AtomicLong(0L);
         try (var fis = new FileInputStream(localFile)) {
             for (var i = 0L; i < totalParts; i++) {
+                engine.throwIfFailed();
                 // 取消后的请求：不再造分片、不再提交（已提交的在分片任务里自行放弃）
                 if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                     LogHelp.i(TAG, "chunked upload cancelled at part " + i + "/" + totalParts
@@ -488,15 +509,16 @@ public class CloudFileHelp {
                 // 背压等待期间同样响应取消，否则取消后要等一整批分片传完才能退出
                 var partFileName = localFile.getName() + ".part" + partName(i);
                 var partFile = new File(tempDir, partFileName);
-                partFiles.add(partFile);
                 var submitted = false;
                 try {
                     var remaining = Math.min(chunkSize, fileSize - totalWritten);
                     try (var fos = new FileOutputStream(partFile)) {
                         while (remaining > 0) {
+                            engine.throwIfFailed();
+                            if (BackupCancel.isCancelledFor(requestAt)) return CANCELLED_RESULT + "cut " + i;
                             var read = fis.read(buffer, 0, (int) Math.min(buffer.length, remaining));
                             if (read == -1) {
-                                break;
+                                throw new java.io.EOFException("source truncated at " + totalWritten + " of " + fileSize);
                             }
                             fos.write(buffer, 0, read);
                             remaining -= read;
@@ -510,7 +532,7 @@ public class CloudFileHelp {
                             new PartTask(partIndex, partFile, partSize),
                             task -> {
                                 try {
-                                    // 排队期间备份被取消：直接放弃这一片（此时上传只会白跑，云端目录正在被删）
+                                    // 排队期间备份被取消：直接放弃这一片（此时上传只会白跑）
                                     if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                                         return;
                                     }
@@ -559,9 +581,9 @@ public class CloudFileHelp {
                             () -> com.suileyan.comm.BackupCancel.isCancelledFor(requestAt),
                             task -> { /* 进度已在 uploader 内上报 */ });
                     if (!submitted) {
-                        LogHelp.i(TAG, "chunked upload cancelled while waiting part slot " + i + "/" + totalParts
-                                + ": " + localFile.getName());
-                        return CANCELLED_RESULT + "part " + i + "/" + totalParts;
+                        engine.throwIfFailed();
+                        if (BackupCancel.isCancelledFor(requestAt)) return CANCELLED_RESULT + "part " + i;
+                        throw new java.io.InterruptedIOException("part submission interrupted: " + i);
                     }
                 } finally {
                     // 切分或提交失败/取消：这一片没进线程池，自己删掉（背压额度由引擎在未提交时归还）
@@ -570,38 +592,23 @@ public class CloudFileHelp {
                     }
                 }
             }
-        } catch (Exception e) {
-            // 切分/提交异常：先让在途分片任务真正结束，再清理分片文件与已上传的远端分片
-            engine.stopAndAwait();
-            deletePartFiles(partFiles);
-            // 取消场景下云端目录正在被整体删除，逐片清理只会刷 404，跳过
-            if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
-                cleanupRemoteChunks(remoteDir, localFile.getName(), totalParts);
-            }
-            throw e;
+            if (!engine.awaitAll(() -> BackupCancel.isCancelledFor(requestAt))) return CANCELLED_RESULT + "await";
+            finished = true;
         } finally {
-            engine.close();
-        }
-        try {
-            // 等待全部分片上传完成（任一失败 → 引擎停止其余任务并抛结构化错误）
-            engine.awaitAll();
-        } catch (UploadException e) {
-            // 关键顺序：必须先让在途分片任务真正结束，再删分片文件。
-            // 分片任务正用 FileInputStream 读本地分片文件，若在读取期间被 unlink，Android 的 sdcardfs/FUSE
-            // 会在 read/close 上抛 EIO（实测「139 upload failed | close failed: EIO」）。
-            // 一片失败会把其他「本来能传完」的分片一起读废，把「单片重试」放大成「整项失败 + 宿主重传整个文件」。
-            engine.stopAndAwait();
-            deletePartFiles(partFiles);
-            if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
-                cleanupRemoteChunks(remoteDir, localFile.getName(), totalParts);
+            if (finished) {
+                engine.close();
+            } else if (engine.stopAndAwait()) {
+                // 当前任务独占目录，只回收排队取消或删除失败的分片。远端保留供排查，避免串行 DELETE 阻塞回调。
+                var leftovers = tempDir.listFiles();
+                if (leftovers != null) for (var file : leftovers) deleteTempFile(file);
+            } else {
+                LogHelp.w(TAG, "分片线程未退出，延后清理: " + tempDir);
             }
-            throw e;
         }
-
         // 全部分片已上传，进入 manifest 校验/提交阶段（租约状态 UPLOADING → VERIFYING）
         UploadLeaseManager.shared().markVerifying(localFile.getAbsolutePath());
 
-        // 取消后不再补 manifest（云端目录正在被删，补了也是残留）
+        // 取消后不再补 manifest（不再发布未完成备份）
         if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
             return CANCELLED_RESULT + "before manifest";
         }
@@ -620,39 +627,15 @@ public class CloudFileHelp {
                 fos.write(manifest.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
             var uploadResult = uploadSingle(manifestFile.getAbsolutePath(), remoteDir);
-            if (uploadResult != null && uploadResult.startsWith("ERROR:")) {
+            if (uploadResult == null || uploadResult.startsWith("ERROR:")) {
                 throw new IllegalStateException(uploadResult);
             }
-        } catch (Exception e) {
-            cleanupRemoteChunks(remoteDir, localFile.getName(), totalParts);
-            throw e;
+            LogHelp.i(TAG, "分片清单已提交: " + remotePath + " parts=" + totalParts + " size=" + fileSize);
         } finally {
             deleteTempFile(manifestFile);
-            // 刻意不清理空的分片目录：并发上传多项时，"本项刚删完最后一片"与"另一项正要写 manifest"
-            // 之间存在窗口，删目录会让对方写文件失败。留一个空目录无成本，下次上传直接复用。
         }
         return "OK: " + remotePath + " (" + fileSize + " bytes, chunked)";
     }
-
-    /** 清理已上传的远端分片与 manifest（尽力而为，失败仅记日志） */
-    private static void cleanupRemoteChunks(String remoteDir, String fileName, long totalParts) {
-        try {
-            var provider = currentProvider();
-            for (var i = 0L; i < totalParts; i++) {
-                try {
-                    provider.deleteFile(remotePath(remoteDir, fileName + ".part" + partName(i)));
-                } catch (Exception ignored) {
-                }
-            }
-            try {
-                provider.deleteFile(remotePath(remoteDir, fileName + MANIFEST_SUFFIX));
-            } catch (Exception ignored) {
-            }
-        } catch (Exception e) {
-            logError("cleanup remote chunks failed", e);
-        }
-    }
-
     /**
      * 若远端存在manifest，则按分片顺序下载并合并；不存在时返回null
      * 校验 manifest 的 parts/size/chunkSize 交叉一致性并设上限（HIGH-09），
@@ -697,50 +680,12 @@ public class CloudFileHelp {
                     return null;
                 }
             }
-            // 分片并行下载（3 线程）：云盘 dlink 限速若为每连接级，并行可线性加速（百度实测单连接 ~30KB/s；
-            // 账号级限速则总吞吐不变，但并行至少不劣化）。按序合并保证文件完整性
-            var partFiles = new java.util.ArrayList<File>((int) parts);
-            var executor = java.util.concurrent.Executors.newFixedThreadPool(3);
-            try {
-                var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>((int) parts);
-                for (var i = 0L; i < parts; i++) {
-                    var partFile = File.createTempFile("mibak_part", ".tmp", parent);
-                    partFiles.add(partFile);
-                    final var idx = i;
-                    futures.add(executor.submit(() -> {
-                        try {
-                            var partResult = downloadSingle(remotePath + ".part" + partName(idx), partFile.getAbsolutePath());
-                            if (partResult == null || partResult.startsWith("ERROR:")) {
-                                throw new IllegalStateException(partResult);
-                            }
-                        } catch (Exception e) {
-                            throw new java.util.concurrent.CompletionException(e);
-                        }
-                    }));
-                }
-                for (var f : futures) {
-                    try {
-                        f.get();
-                    } catch (java.util.concurrent.ExecutionException e) {
-                        var cause = e.getCause();
-                        if (cause instanceof Exception ex) {
-                            throw ex;
-                        }
-                        throw new IllegalStateException(cause);
-                    }
-                }
-                try (var out = new FileOutputStream(localFile)) {
-                    for (var pf : partFiles) {
-                        try (var in = new FileInputStream(pf)) {
-                            streamCopy(in, out);
-                        }
-                    }
-                }
-            } finally {
-                executor.shutdownNow();
-                for (var pf : partFiles) {
-                    deleteTempFile(pf);
-                }
+            // 固定三个下载槽，按序消费后立即释放，避免同时保留整套分片和完整文件。
+            try (var out = new FileOutputStream(localFile)) {
+                com.suileyan.upload.PartRestore.merge(parent, out, parts, declaredSize, chunkSize, (idx, file) -> {
+                    var result = downloadSingle(remotePath + ".part" + partName(idx), file.getAbsolutePath());
+                    if (result == null || result.startsWith("ERROR:")) throw new java.io.IOException(result);
+                });
             }
             // 最终大小校验：与声明 size 不一致（超出或截断）都视为数据异常，删除半成品（HIGH-09 / NEW-L-05）
             if (declaredSize > 0 && localFile.length() != declaredSize) {
@@ -925,16 +870,7 @@ public class CloudFileHelp {
         return String.format(java.util.Locale.ROOT, "%05d", index);
     }
 
-    /**
-     * 分片落盘目录：{@code <AllBackupTemp>/miback/}（模块自管，与宿主数据目录分离）。
-     * 分片是"边切边传、传完即删"的，放在这里既不会被宿主清理自己的备份目录时误删，
-     * 也便于上传异常中断后统一清理残留分片。
-     */
-    private static File chunkTempDir() {
-        return new File(new File(com.suileyan.comm.LocalBackupFileHelp.TEMP_BACKUP_ROOT), "miback");
-    }
-
-    /** 遗留分片判定阈值：6 小时没被动过才算孤儿（正常一次上传最长也就几十分钟） */
+    /** 遗留分片判定阈值：6 小时没被动过才算孤儿 */
     private static final long ORPHAN_PART_IDLE_MS = 6L * 60 * 60 * 1000L;
     private static volatile boolean orphanSwept = false;
 
@@ -943,10 +879,10 @@ public class CloudFileHelp {
      *
      * 分片是"边切边传、传完即删"的，正常路径不残留；但进程被杀时磁盘上会留下一整批分片
      * （实测取消一次微信备份残留 97 片 ≈ 6.36GB，直接把手机端可用空间吃掉一大块）。
-     * 这里只删 6 小时以上没动过的 {@code *.partNNNNN} / {@code *.mibak.json}，
-     * 绝不会碰到正在上传的分片；每个进程生命周期最多全量扫一次。
+     * 仅扫描模块临时区，回收超过 6 小时的遗留文件。
+     * 每个进程生命周期最多全量扫一次。
      */
-    private static void sweepOrphanPartsOnce() {
+    private static synchronized void sweepOrphanPartsOnce() {
         if (orphanSwept) {
             return;
         }
@@ -954,9 +890,7 @@ public class CloudFileHelp {
         try {
             var cutoff = System.currentTimeMillis() - ORPHAN_PART_IDLE_MS;
             var root = new File(com.suileyan.comm.LocalBackupFileHelp.TEMP_BACKUP_ROOT);
-            var count = sweepOrphanParts(root, cutoff, false);
-            // 顺带收掉被清空的分片目录（miback 空了就删，不会碰到宿主目录）
-            com.suileyan.comm.LocalBackupFileHelp.deleteEmptyDirsUntilTempRoot(new File(root, "miback"));
+            var count = sweepOrphanParts(new File(root, "miback"), cutoff);
             if (count > 0) {
                 LogHelp.i(TAG, "清理遗留分片/临时文件 " + count + " 个（上次异常中断残留）");
             }
@@ -964,69 +898,20 @@ public class CloudFileHelp {
             LogHelp.w(TAG, "sweep orphan parts failed", e);
         }
     }
-
-    /**
-     * 递归清理孤儿临时文件，返回删除个数；目录不可读时静默跳过。
-     *
-     * @param moduleOwned 当前目录是否位于模块专属临时区（{@code AllBackupTemp/miback}）之下。
-     *                    模块目录里的文件都是上传中间产物（分片、fd 落盘副本），超时一律可删；
-     *                    其余位置只认分片/manifest 的固定命名，避免误删宿主的备份数据
-     */
-    private static int sweepOrphanParts(File dir, long cutoff, boolean moduleOwned) {
+    /** 只扫描模块自己的临时区。宿主目录中的文件即便同名也不属于本模块。 */
+    private static int sweepOrphanParts(File dir, long cutoff) {
         var children = dir.listFiles();
-        if (children == null) {
-            return 0;
-        }
+        if (children == null) return 0;
         var removed = 0;
         for (var child : children) {
             if (child.isDirectory()) {
-                removed += sweepOrphanParts(child, cutoff, moduleOwned || "miback".equals(child.getName()));
-                continue;
-            }
-            var name = child.getName();
-            // 模块专属目录内都是上传中间产物（分片、fd 落盘副本），超时即可删；
-            // 模块目录之外只认「本模块生成过的确切命名」，避免误删宿主的备份数据：
-            //   - 分片：<源文件名>.partNNNNN，源文件必然是宿主的 *.bak 备份文件
-            //   - manifest：<源文件名>.mibak.json（".mibak" 是本模块专有后缀）
-            // 单靠 "*.partNNNNN" 不够：宿主自己也可能有同风格临时文件，6h 阈值挡不住
-            // "宿主一个跑了一晚上的大项"，所以额外要求带 .bak 源文件标记。
-            var orphan = moduleOwned
-                    || (PART_FILE_PATTERN.matcher(name).matches() && name.contains(".bak.part"))
-                    || name.endsWith(MANIFEST_SUFFIX);
-            if (orphan && child.lastModified() < cutoff && child.delete()) {
+                removed += sweepOrphanParts(child, cutoff);
+                if (child.lastModified() < cutoff) child.delete();
+            } else if (child.lastModified() < cutoff && child.delete()) {
                 removed++;
             }
         }
         return removed;
-    }
-
-    /** 拷贝流内容，调用方负责关闭输入输出流 */
-    private static void streamCopy(java.io.InputStream in, java.io.OutputStream out) throws Exception {
-        var buffer = new byte[BUFFER_SIZE];
-        var len = 0;
-        while ((len = in.read(buffer)) != -1) {
-            out.write(buffer, 0, len);
-        }
-    }
-
-    /**
-     * 删除本轮切出的分片文件（失败/取消兜底）。
-     *
-     * 分片任务正常结束时会在自己的 finally 里删片，但被 {@code Future.cancel} 取消、
-     * 尚未开始执行的任务不会走 finally —— 依赖它就会像旧实现一样在盘上留下整批分片。
-     * 已经删掉的文件这里再删是 no-op。
-     *
-     * 注意：调用前必须确保在途分片任务已结束（{@link PartUploadEngine#stopAndAwait()}），
-     * 否则会与读取线程撞车（Android sdcardfs/FUSE 的 EIO）。
-     */
-    private static void deletePartFiles(java.util.List<File> partFiles) {
-        if (partFiles == null || partFiles.isEmpty()) {
-            return;
-        }
-        for (var file : partFiles) {
-            deleteTempFile(file);
-        }
-        partFiles.clear();
     }
 
     /** 删除临时切片文件，失败时只记录日志 */
