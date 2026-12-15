@@ -1735,6 +1735,11 @@ const indexHTML = `<!DOCTYPE html>
  #devices:empty::after{content:"暂无已配对设备";color:var(--text2);font-size:13px}
  .device{display:inline-flex;align-items:center;gap:7px;background:var(--chip);
   border-radius:980px;padding:5px 14px;font-size:13px;margin:4px 6px 0 0}
+ #reports details{border-top:1px solid var(--hair);padding:6px 0;font-size:14px}
+ #reports button{margin:4px;max-width:100%;overflow-wrap:anywhere}
+ #reportCount{margin:0}
+ #mergeState{font-size:13px;color:var(--text2)}
+ #mergeProgress{width:100%;accent-color:var(--accent)}
  #log{background:var(--field);border-radius:10px;height:200px;overflow:auto;padding:12px 14px;
   font:12px/1.6 ui-monospace,"SF Mono",Menlo,Consolas,monospace;white-space:pre-wrap;color:var(--text2)}
  #toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%) translateY(20px);
@@ -1803,13 +1808,18 @@ const indexHTML = `<!DOCTYPE html>
  </div>
 
  <div class="card">
-  <h2>备份完整性检查</h2>
+  <h2>备份管理中心</h2>
   <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
   <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
   <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。</p>
   <div id="mergeState" style="overflow-wrap:anywhere" role="status"></div>
   <progress id="mergeProgress" hidden></progress>
-  <button onclick="inspectHistory(this)">检查备份</button>
+  <div class="row" style="flex-wrap:wrap">
+   <button id="scan" onclick="inspectHistory(this)">检查备份</button>
+   <button class="plain" id="exportReport" disabled onclick="downloadReport()">导出检查报告</button>
+   <span class="hint" id="reportCount" aria-live="polite"></span>
+  </div>
+  <input type="search" id="filterHistory" placeholder="按目录、阶段或问题筛选" aria-label="筛选备份" oninput="filterHistoryRows()" hidden>
   <div id="reports" style="overflow-wrap:anywhere"></div>
  </div>
  <div class="card">
@@ -1844,26 +1854,61 @@ async function mergeStatus(){
   setTimeout(mergeStatus,2000);
 }
 mergeStatus();
+let historyData;
+function filterHistoryRows(){
+  const term=document.getElementById('filterHistory').value.toLowerCase().trim();
+  let count=0;
+  for(const row of document.querySelectorAll('#reports details')){
+    row.hidden=!row.textContent.toLowerCase().includes(term);if(!row.hidden)count++;
+  }
+  document.getElementById('reportCount').textContent=count+' / '+historyData.sessions.length+' 个会话';
+}
+function downloadReport(){
+  if(!historyData || !confirm('报告包含全部会话的目录和文件名，分享前请检查隐私。继续导出？'))return;
+  const a=document.createElement('a');a.download='miback-inspection.json';
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(historyData,null,2)],{type:'application/json'}));
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+}
 async function inspectHistory(button){
+  const download=document.getElementById('exportReport'), filter=document.getElementById('filterHistory');
+  download.disabled=true;filter.hidden=true;document.getElementById('reportCount').textContent='';
   const area=document.getElementById('reports'); button.disabled=true; area.textContent='检查中…';
   try {
-    const res=await fetch('/api/inspect'); if(!res.ok)throw Error(await res.text());
+    const res=await fetch('/api/sessions'); if(!res.ok)throw Error(await res.text());
     const data=await res.json(); area.textContent=(data.warnings||[]).join(' · ');
-    if(!data.backups?.length)area.append(' 暂未发现备份。');
-    for(const row of data.backups||[]){
+    historyData=data;download.disabled=false;filter.hidden=!data.sessions.length;
+    if(!data.sessions.length)area.append(' 暂未发现备份。');
+    for(const row of data.sessions){
       const card=document.createElement('details'), title=document.createElement('summary');
-      title.textContent=[row.status,row.dir,fmtBytes(row.bytes),row.issueCount+' 个问题'].join(' · ');
+      title.textContent=[row.phase,row.status,row.dir,fmtBytes(row.bytes),row.issueCount+' 个问题'].join(' · ');
       title.style.cssText='cursor:pointer;padding:12px 0';card.append(title);
       const info=document.createElement('div');info.className='hint';
-      info.textContent='分片 '+row.parts+' · 清单 '+row.manifests+' · 描述文件 '+(row.descriptor?'有':'无')+' · end '+(row.end?'有':'无');card.append(info);
+      const updated=row.updated?new Date(row.updated*1000).toLocaleString():'时间未知';
+      const hint=document.createElement('p');hint.textContent=row.hint;card.append(hint);
+      info.textContent=updated+' · 文件 '+row.files+' · 分片 '+row.parts+' · 清单 '+row.manifests+' · 描述文件 '+(row.descriptor?'有':'无')+' · end '+(row.end?'有':'无');card.append(info);
+      if(row.lastFile) info.append(document.createElement('br'),'最近传输 '+row.lastFile+' · 在传 '+row.activeUploads+' · 本次运行失败 '+row.failures+' 次');
+      if(row.staleTemps && !row.active){
+        const clean=document.createElement('button');clean.className='small plain';clean.textContent='清理过期临时文件 ('+row.staleTemps+')';
+        clean.onclick=async()=>{
+          if(!confirm('清理 '+row.dir+' 中超过 24 小时的接收临时文件？分片、清单和备份文件会保留。'))return;
+          clean.disabled=true;
+          try{
+            const r=await postAction('/api/sessions/cleanup?dir='+encodeURIComponent(row.dir),{});
+            const result=await r.json();toast('清理 '+result.removed+' 个，释放 '+fmtBytes(result.bytes)+'，失败 '+result.failed+' 个');
+            await inspectHistory(button);
+          }catch(e){toast(e.message)}finally{clean.disabled=false}
+        };card.append(clean);
+      }
       for(const issue of row.issues||[]){const item=document.createElement('div');item.textContent=issue;card.append(item)}
       for(const name of row.mergeable||[]){
         const btn=document.createElement('button');btn.textContent='合并 '+name;
         btn.onclick=async()=>{try{await postAction('/api/merge',{dir:row.dir,name});toast('已加入合并队列')}catch(e){toast(e.message)}};
         card.append(btn);
       }
+      if(row.issueCount>row.issues.length)card.append('仅显示前 '+row.issues.length+' 个问题');
       area.append(card);
     }
+    filterHistoryRows();
   } catch(e){area.textContent='检查失败 '+e.message} finally {button.disabled=false}
 }
 let lastPair = "";
