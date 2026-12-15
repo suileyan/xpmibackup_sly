@@ -21,6 +21,16 @@ public final class BackupRetention {
         return false;
     }
 
+    public static boolean sameContents(java.io.File left, java.io.File right) throws java.io.IOException {
+        if (left.length() == 0 || left.length() != right.length()) return false;
+        try (var a = new java.io.BufferedInputStream(new java.io.FileInputStream(left));
+             var b = new java.io.BufferedInputStream(new java.io.FileInputStream(right))) {
+            int value;
+            while ((value = a.read()) != -1) if (value != b.read()) return false;
+            return b.read() == -1;
+        }
+    }
+
     private static boolean closed(List<RemoteEntry> entries) {
         if (!hasDescriptor(entries)) return false;
         boolean found = false;

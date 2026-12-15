@@ -31,6 +31,16 @@ public class BackupRetentionT {
         assert BackupRetention.expired("backups", old, 1, entries::get).isEmpty();
         assert BackupRetention.expired("backups", "backups/20261213_120000", 1, entries::get).isEmpty();
         assert BackupRetention.expired("backups", current, 0, path -> { throw new AssertionError(); }).isEmpty();
+        var left = java.io.File.createTempFile("descriptor", ".xml");
+        var right = java.io.File.createTempFile("remote", ".xml");
+        try {
+            assert !BackupRetention.sameContents(left, right);
+            java.nio.file.Files.writeString(left.toPath(), "<a/>");
+            java.nio.file.Files.writeString(right.toPath(), "<b/>");
+            assert !BackupRetention.sameContents(left, right);
+            java.nio.file.Files.writeString(right.toPath(), "<a/>");
+            assert BackupRetention.sameContents(left, right);
+        } finally { left.delete(); right.delete(); }
         System.out.println("BackupRetentionT PASS");
     }
 }

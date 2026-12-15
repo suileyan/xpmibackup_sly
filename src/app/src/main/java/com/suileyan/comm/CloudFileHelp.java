@@ -118,12 +118,6 @@ public class CloudFileHelp {
      */
     public static boolean uploadWithProgress(String localPath, Object progressListener, String remoteDir,
                                              String taskId, long requestAt) {
-        return uploadWithProgress(localPath, progressListener, remoteDir, taskId, requestAt, null);
-    }
-
-    /** 在宿主收到成功回调前登记元数据，避免下一项 end 立即触发重复补传。 */
-    public static boolean uploadWithProgress(String localPath, Object progressListener, String remoteDir,
-                                             String taskId, long requestAt, Runnable onCommitted) {
         if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
             LogHelp.i(TAG, "upload skipped (backup cancelled): " + localPath);
             return false;
@@ -157,7 +151,6 @@ public class CloudFileHelp {
             }
             if (BackupCancel.isCancelledFor(requestAt)) return false;
             committed = true;
-            return true;
         } catch (UploadException ue) {
             uploadError = ue.error();
             if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
@@ -178,7 +171,6 @@ public class CloudFileHelp {
             // 成功 → COMMITTED（此后允许删除本地源文件）；失败/取消 → FAILED（本地源文件一律保留）
             if (committed) {
                 UploadLeaseManager.shared().commit(leaseKey);
-                if (onCommitted != null) onCommitted.run();
                 if (cb != null) cb.onFinish(taskId, 0, "success");
             } else {
                 UploadLeaseManager.shared().release(leaseKey, uploadError);
@@ -186,6 +178,20 @@ public class CloudFileHelp {
                     cb.onFinish(taskId, -1, uploadError.message());
                 }
             }
+        }
+        // 完成通知可能触发宿主取消。没有送达时保留本地源文件和历史目录。
+        return cb != null && cb.finishDelivered() && !BackupCancel.isCancelledFor(requestAt);
+    }
+
+    /** 只比较当前目标的描述文件，避免复用上轮或另一个账号的目录缓存。 */
+    public static boolean sameDescriptor(String dir, File local) throws Exception {
+        var copy = File.createTempFile("mibak_descriptor", ".tmp");
+        try {
+            var result = downloadSingle(remotePath(dir, "descript.xml"), copy.getAbsolutePath());
+            if (result == null || result.startsWith("ERROR:") || copy.length() != local.length()) return false;
+            return BackupRetention.sameContents(local, copy);
+        } finally {
+            deleteTempFile(copy);
         }
     }
 

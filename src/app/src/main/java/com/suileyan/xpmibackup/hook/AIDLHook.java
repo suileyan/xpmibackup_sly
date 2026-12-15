@@ -1194,8 +1194,7 @@ public class AIDLHook {
             // 导致取消/失败后仍把本地源文件删掉）
             BackupWatch.phase(taskId, "等待上传进度");
             var uploaded = CloudFileHelp.uploadWithProgress(
-                    localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt,
-                    "descript.xml".equals(fileName) ? () -> DESCRIPTOR_UPLOADED_DIRS.add(remoteDir) : null);
+                    localFile.getAbsolutePath(), listener, remoteDir, taskId, requestAt);
             if (!uploaded) {
                 // 上传失败/取消：打印结构化错误（taskId/filePath/partIndex/cause/retryable），本地源文件一律保留
                 var uploadErr = com.suileyan.upload.UploadLeaseManager.shared()
@@ -1207,7 +1206,6 @@ public class AIDLHook {
             // 此处宿主已经收到成功回调，不允许后续清理异常再发送一次失败。
             try {
                 if (isBackupEndFile(fileName)) {
-                    DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir);
                     CloudFileHelp.cleanupOldBackups(remoteDir);
                 } else if (!"descript.xml".equals(fileName)) {
                     deleteLocalSourceAfterUpload(sourceFile);
@@ -1260,36 +1258,36 @@ public class AIDLHook {
     }
 
     /**
-     * 宿主已自行上传过 descript.xml 的远端目录（本会话内）。
-     * end 标记到达时据此跳过补传——正常备份流程宿主会自己传 descript.xml，
-     * 模块再补一次是重复上传（139 会回 exist=true 且不下发上传会话，旧实现据此抛假错误）。
-     * 取用即移除，避免长期驻留。
-     */
-    private static final java.util.Set<String> DESCRIPTOR_UPLOADED_DIRS =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
-
-    /**
      * 自动备份完成时补传本地备份描述文件
      */
     private static void uploadLocalDescriptorIfPresent(File backupDir, String remoteDir) {
         if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
             throw new IllegalStateException("无法定位 descript.xml，暂不上传 end");
         }
-        if (DESCRIPTOR_UPLOADED_DIRS.contains(remoteDir)) {
-            LogHelp.i(TAG, "宿主已上传 descript.xml，跳过补传: " + remoteDir);
-            return;
-        }
         var descriptFile = new File(backupDir, "descript.xml");
+        var remotePresent = com.suileyan.comm.BackupRetention.hasDescriptor(CloudFileHelp.listEntries(remoteDir));
+        if (!descriptFile.exists() && remotePresent) return;
         if (!descriptFile.isFile() || descriptFile.length() == 0) {
-            // 进程重启后内存记录已清空，可以通过远端列表确认已提交的描述文件。
-            if (com.suileyan.comm.BackupRetention.hasDescriptor(CloudFileHelp.listEntries(remoteDir))) return;
             throw new IllegalStateException("未确认非空 descript.xml，暂不上传 end: " + remoteDir);
+        }
+        if (remotePresent) {
+            try {
+                if (CloudFileHelp.sameDescriptor(remoteDir, descriptFile)) return;
+            } catch (Exception e) {
+                throw new IllegalStateException("无法核对远端 descript.xml，暂不上传 end", e);
+            }
         }
         var result = CloudFileHelp.upload(descriptFile.getAbsolutePath(), remoteDir);
         if (result == null || result.startsWith("ERROR:") || result.startsWith(CloudFileHelp.CANCELLED_RESULT)) {
             throw new IllegalStateException("upload local descript.xml failed: " + result);
         }
-        DESCRIPTOR_UPLOADED_DIRS.add(remoteDir);
+        if (remotePresent) {
+            try {
+                if (!CloudFileHelp.sameDescriptor(remoteDir, descriptFile)) throw new IllegalStateException("描述文件内容不一致");
+            } catch (Exception e) {
+                throw new IllegalStateException("未确认描述文件已更新，暂不上传 end", e);
+            }
+        }
     }
 
     /**

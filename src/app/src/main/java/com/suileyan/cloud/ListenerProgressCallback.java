@@ -21,6 +21,9 @@ public class ListenerProgressCallback implements ProgressCallback {
     private static final String TAG = "XpMiBackup";
 
     private final Object listener;
+    private boolean finishDelivered;
+
+    public boolean finishDelivered() { return finishDelivered; }
 
     public ListenerProgressCallback(Object listener) {
         this.listener = listener;
@@ -49,6 +52,7 @@ public class ListenerProgressCallback implements ProgressCallback {
         BackupWatch.phase(taskId, "等待宿主完成回调返回");
         boolean delivered = invoke(listener, "l0", new Class[]{String.class, int.class, String.class},
                 ProgressCallbackHelp.safeString(taskId), code, ProgressCallbackHelp.safeString(msg));
+        finishDelivered = delivered;
         if (!delivered) LogHelp.e(TAG, "完成回调未送达 task=" + taskId + " code=" + code);
         BackupWatch.finish(taskId, delivered && code == 0);
     }
