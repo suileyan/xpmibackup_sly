@@ -16,6 +16,7 @@ import (
 // 深度校验和导出均不变更备份树中的任何文件。队列串行以限制磁盘竞争。
 type mergeJob struct {
 	root       string
+	temp       string
 	VerifyOnly bool   `json:"verifyOnly"`
 	Path       string `json:"path"`
 	Output     string `json:"output"`
@@ -27,11 +28,13 @@ type mergeJob struct {
 
 type mergeQueue struct {
 	mu            sync.Mutex
+	journalDir    string
+	loaded        map[string]bool
 	pending       []*mergeJob
 	current, last *mergeJob
 }
 
-var exports mergeQueue
+var exports = mergeQueue{journalDir: filepath.Dir(configPath())}
 
 var errOutputConflict = errors.New("已有副本冲突，已保留原件")
 
@@ -75,21 +78,35 @@ func mergeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
-	root = filepath.Clean(root)
+func newMergeJob(root, rel string, verifyOnly bool) (*mergeJob, error) {
+	rel = filepath.Clean(rel)
 	if !filepath.IsAbs(root) || filepath.Dir(root) == root || !filepath.IsLocal(rel) || rel == "." || strings.Contains(rel, ":") {
-		return fmt.Errorf("请使用独立的备份目录和有效的相对路径")
+		return nil, fmt.Errorf("请使用独立的备份目录和有效的相对路径")
 	}
 	path := filepath.ToSlash(rel)
 	output := ""
 	if !verifyOnly {
 		output = filepath.Join(root+"-merged", rel)
 	}
+	return &mergeJob{root: root, Path: path, Output: output, VerifyOnly: verifyOnly}, nil
+}
+
+func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
+	root = filepath.Clean(root)
+	job, err := newMergeJob(root, rel, verifyOnly)
+	if err != nil {
+		return err
+	}
 	duplicate := func(j *mergeJob) bool {
-		return j != nil && j.root == root && j.Path == path && j.VerifyOnly == verifyOnly
+		return j != nil && j.root == root && j.Path == job.Path && j.VerifyOnly == verifyOnly
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if !verifyOnly {
+		if err := q.restoreLocked(root); err != nil {
+			return err
+		}
+	}
 	if duplicate(q.current) {
 		return fmt.Errorf("任务正在执行")
 	}
@@ -101,7 +118,13 @@ func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
 	if len(q.pending) >= 1024 {
 		return fmt.Errorf("任务队列已满")
 	}
-	q.pending = append(q.pending, &mergeJob{root: root, Path: path, Output: output, VerifyOnly: verifyOnly})
+	q.pending = append(q.pending, job)
+	if !verifyOnly {
+		if err := q.saveLocked(root); err != nil {
+			q.pending = q.pending[:len(q.pending)-1]
+			return fmt.Errorf("无法保存合并队列，任务未入队 %w", err)
+		}
+	}
 	if len(q.pending) == 1 && q.current == nil {
 		go q.run()
 	}
@@ -123,7 +146,7 @@ func (q *mergeQueue) run() {
 			j.Status = "深度校验中"
 		}
 		q.mu.Unlock()
-		err := processParts(j.root, j.Path, j.VerifyOnly, func(status string, done, total int64) {
+		err := q.process(j, func(status string, done, total int64) {
 			q.mu.Lock()
 			j.Status, j.Done, j.Total = status, done, total
 			q.mu.Unlock()
@@ -144,6 +167,11 @@ func (q *mergeQueue) run() {
 			j.Status = "已合并"
 		}
 		q.last, q.current = j, nil
+		if !j.VerifyOnly {
+			if err := q.saveLocked(j.root); err != nil {
+				j.Error += fmt.Sprintf(" 更新队列失败，重启后可能重复检查 %v", err)
+			}
+		}
 		empty := len(q.pending) == 0
 		q.mu.Unlock()
 		if j.VerifyOnly {
@@ -224,6 +252,15 @@ func checkExistingExport(final string, old os.FileInfo, manifest string, before 
 }
 
 func processParts(root, rel string, verifyOnly bool, progress mergeProgress) error {
+	j, err := newMergeJob(filepath.Clean(root), rel, verifyOnly)
+	if err != nil {
+		return err
+	}
+	return (*mergeQueue)(nil).process(j, progress)
+}
+
+func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
+	root, rel, verifyOnly := j.root, j.Path, j.VerifyOnly
 	dir, err := mergeDir(root, rel, false)
 	if err != nil {
 		return err
@@ -251,6 +288,11 @@ func processParts(root, rel string, verifyOnly bool, progress mergeProgress) err
 			return err
 		}
 		final = filepath.Join(dst, name)
+		if j.temp != "" {
+			if err := removeInterruptedMerge(dst, j.temp); err != nil {
+				return err
+			}
+		}
 		if existing, err := os.Lstat(final); err == nil {
 			return checkExistingExport(final, existing, manifest, before, m, progress)
 		} else if !os.IsNotExist(err) {
@@ -286,6 +328,15 @@ func processParts(root, rel string, verifyOnly bool, progress mergeProgress) err
 		}
 		defer os.Remove(f.Name())
 		defer f.Close()
+		if q != nil {
+			q.mu.Lock()
+			j.temp = filepath.Base(f.Name())
+			err = q.saveLocked(root)
+			q.mu.Unlock()
+			if err != nil {
+				return fmt.Errorf("无法记录合并临时文件 %w", err)
+			}
+		}
 	}
 	buf := make([]byte, 1<<20)
 	var done int64

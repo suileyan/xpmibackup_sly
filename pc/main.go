@@ -1433,6 +1433,7 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		davFS.root = abs
 		davFS.mu.Unlock()
 		c.setRoot(abs)
+		exports.start(abs)
 		logf("备份目录设置为 %s", abs)
 		w.WriteHeader(http.StatusNoContent)
 
@@ -1828,7 +1829,7 @@ const indexHTML = `<!DOCTYPE html>
   <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
   <p class="hint">对含 SHA-256 的清单，可逐文件深度校验原分片。校验会读取所有分片，无需生成完整副本。</p>
   <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
-  <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。</p>
+  <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。重启后自动重新执行此目录未完成的合并任务，关闭自动合并只影响新任务。</p>
   <div id="mergeState" style="overflow-wrap:anywhere" role="status"></div>
   <progress id="mergeProgress" hidden></progress>
   <div class="row" style="flex-wrap:wrap">
@@ -2104,7 +2105,13 @@ func main() {
 	}
 	var lastErr error
 	for attempt := 1; attempt <= httpBindAttempts; attempt++ {
-		lastErr = srv.ListenAndServe()
+		// 成功占用监听端口后才恢复合并，避免重复启动的进程并发消费队列。
+		listener, err := net.Listen("tcp", addr)
+		lastErr = err
+		if err == nil {
+			exports.start(rootDir)
+			lastErr = srv.Serve(listener)
+		}
 		if lastErr == nil || errors.Is(lastErr, http.ErrServerClosed) {
 			return
 		}
