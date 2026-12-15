@@ -604,6 +604,7 @@ public class AIDLHook {
         var aidlPath = (String) args[3];
         var listener = args[5];
         if (pfd == null) {
+            notifyProgressFinish(listener, taskId, -1, "missing upload file descriptor");
             return;
         }
         // 记录"宿主发起本次上传"的时刻：取消判定必须以请求时刻为准，
@@ -1181,6 +1182,9 @@ public class AIDLHook {
                     + " hostDenom=" + (scale != null ? scale[0] + (scale[1] != 0 ? "(special)" : "") : "n/a")
                     + " listener=" + (listener == null ? "null" : listener.getClass().getName())
                     + " item=" + BackupHook.describeNasTaskItem(hostClassLoader, taskId));
+            if ("descript.xml".equals(fileName) && localFile.length() == 0) {
+                throw new IllegalStateException("descript.xml 为空，保留未完成备份");
+            }
             // 补传失败必须先报告错误，避免远端出现已经结束的假象。
             if (isBackupEndFile(fileName) && !com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 BackupWatch.phase(taskId, "检查或补传 descript.xml");
@@ -1200,17 +1204,18 @@ public class AIDLHook {
                         + (uploadErr != null ? " [" + uploadErr.message() + "]" : ""));
                 return;
             }
-            if (isBackupEndFile(fileName)) {
-                DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir);
-                CloudFileHelp.cleanupOldBackups();
-            } else if (!"descript.xml".equals(fileName)) {
-                deleteLocalSourceAfterUpload(sourceFile);
+            // 此处宿主已经收到成功回调，不允许后续清理异常再发送一次失败。
+            try {
+                if (isBackupEndFile(fileName)) {
+                    DESCRIPTOR_UPLOADED_DIRS.remove(remoteDir);
+                    CloudFileHelp.cleanupOldBackups(remoteDir);
+                } else if (!"descript.xml".equals(fileName)) {
+                    deleteLocalSourceAfterUpload(sourceFile);
+                }
+                logLocalBackupDirState(localFile.getParentFile());
+            } catch (Exception cleanupError) {
+                logError("上传已提交，后续清理失败", cleanupError);
             }
-            // 诊断：记录本地备份目录此刻还剩什么。
-            // 用于定位「宿主传完所有项却迟迟不发 end 标记」的停滞问题（表现为进度卡 99%）——
-            // 停滞时日志里最后一条本行，就是宿主收尾阶段能看到的本地文件清单：
-            // 若此时没有 descript.xml，说明宿主还没生成它；若整个目录都不存在，说明是被清理掉了。
-            logLocalBackupDirState(localFile.getParentFile());
         } finally {
             if (copiedTempFile != null) {
                 deleteTempFile(copiedTempFile);
@@ -1268,16 +1273,17 @@ public class AIDLHook {
      */
     private static void uploadLocalDescriptorIfPresent(File backupDir, String remoteDir) {
         if (backupDir == null || remoteDir == null || remoteDir.isEmpty()) {
-            return;
+            throw new IllegalStateException("无法定位 descript.xml，暂不上传 end");
         }
         if (DESCRIPTOR_UPLOADED_DIRS.contains(remoteDir)) {
             LogHelp.i(TAG, "宿主已上传 descript.xml，跳过补传: " + remoteDir);
             return;
         }
         var descriptFile = new File(backupDir, "descript.xml");
-        if (!descriptFile.exists() || !descriptFile.isFile()) {
-            LogHelp.w(TAG, "收到 end 时未找到可补传的描述文件: " + descriptFile);
-            return;
+        if (!descriptFile.isFile() || descriptFile.length() == 0) {
+            // 进程重启后内存记录已清空，可以通过远端列表确认已提交的描述文件。
+            if (com.suileyan.comm.BackupRetention.hasDescriptor(CloudFileHelp.listEntries(remoteDir))) return;
+            throw new IllegalStateException("未确认非空 descript.xml，暂不上传 end: " + remoteDir);
         }
         var result = CloudFileHelp.upload(descriptFile.getAbsolutePath(), remoteDir);
         if (result == null || result.startsWith("ERROR:") || result.startsWith(CloudFileHelp.CANCELLED_RESULT)) {

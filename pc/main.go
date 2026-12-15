@@ -561,8 +561,8 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			w.WriteHeader(http.StatusMethodNotAllowed) // 客户端 mkdir 逐级吞掉该错误
 			return
 		}
-		logf("MKCOL FAIL %s (%v)", rel, err)
 		if err := os.MkdirAll(local, 0o755); err != nil {
+			logf("MKCOL FAIL %s (%v)", rel, err)
 			http.Error(w, "409 Conflict", http.StatusConflict)
 			return
 		}

@@ -356,29 +356,18 @@ public class CloudFileHelp {
         }
     }
 
-    /**
-     * 只保留backup_max个最新备份目录；backup_max小于等于0表示不限制
-     */
-    public static void cleanupOldBackups() {
+    /** 只清理同一目标下早于本次备份且具备描述文件和结束标记的历史目录。 */
+    public static void cleanupOldBackups(String currentDir) {
         try {
             var max = ConfigHelp.getInt("backup_max", 5);
-            if (max <= 0) {
-                return;
+            if (max <= 0) return;
+            var provider = currentProvider();
+            var root = ConfigHelp.getString("backup_path", "");
+            var targets = BackupRetention.expired(root, currentDir, max, provider::listEntries);
+            for (var dir : targets) {
+                if (!provider.id().equals(currentProvider().id())) return;
+                provider.deleteDir(dir);
             }
-            // 只处理备份目录（\d{8}_\d{6}）：listDirs() 返回云端根目录全部文件夹，
-            // 若直接排序删除会误删根下用户自己的文件夹（HIGH：139 根含照片/文档等）
-            var dirs = new java.util.ArrayList<>(listBackupDirs());
-            if (dirs.size() <= max) {
-                return;
-            }
-            java.util.Collections.sort(dirs);
-            var toDelete = dirs.subList(0, dirs.size() - max);
-            var backupPath = ConfigHelp.getString("backup_path", "");
-            var targets = new java.util.ArrayList<String>(toDelete.size());
-            for (var dir : toDelete) {
-                targets.add(backupDirPath(backupPath, dir));
-            }
-            deleteRemoteDirs(targets);
         } catch (Exception e) {
             logError("cleanupOldBackups failed", e);
         }
