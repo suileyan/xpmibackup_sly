@@ -535,6 +535,9 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 	start := time.Now()
 	switch r.Method {
 	case "OPTIONS":
+		if servePartWindow(w, r, rel) {
+			return
+		}
 		w.Header().Set("DAV", "1, 2")
 		w.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL")
 		w.WriteHeader(http.StatusOK)

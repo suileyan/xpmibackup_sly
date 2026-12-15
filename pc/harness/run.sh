@@ -24,6 +24,8 @@ javac -encoding UTF-8 \
   "$APP_SRC/comm/AtomicFile.java" \
   "$APP_SRC/comm/LogHelp.java" \
   "$APP_SRC/comm/ConfigHelp.java" \
+  "$APP_SRC/upload/PartHashes.java" \
+  "$APP_SRC/upload/PartPresence.java" \
   "$APP_SRC/comm/WebdavFileHelp.java" \
   "$PC_WIN/harness/Harness.java"
 echo "编译通过"

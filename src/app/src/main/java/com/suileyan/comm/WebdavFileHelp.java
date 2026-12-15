@@ -2,6 +2,7 @@ package com.suileyan.comm;
 
 import com.suileyan.cloud.ProgressCallback;
 import com.suileyan.cloud.RemoteEntry;
+import com.suileyan.upload.PartPresence;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -374,6 +375,28 @@ public class WebdavFileHelp {
     }
 
     private static final String PART_DIGEST = "X-Miback-SHA256";
+    private static final PartPresence PRESENCE = new PartPresence();
+    private static final Pattern PART_SUFFIX = Pattern.compile("[.]part([0-9]{5})$");
+
+    private static boolean needsDigest(String path, File part) throws java.io.IOException {
+        var matcher = PART_SUFFIX.matcher(path);
+        if (!matcher.find()) return true;
+        var index = Integer.parseInt(matcher.group(1));
+        var offset = index % PartPresence.WIDTH;
+        var window = "v1:" + (index - offset);
+        var url = remoteUrl(path.substring(0, matcher.start()));
+        // 每次切片都用独立临时目录，重试时重新探测之前传好的分片。
+        var key = part.getParent() + "|" + url + "|" + window;
+        return PRESENCE.needsDigest(key, offset, () -> {
+            var request = newRequest(url).method("OPTIONS", null).header("X-Miback-Window", window).build();
+            var call = getClient().newCall(request);
+            call.timeout().timeout(10, TimeUnit.SECONDS);
+            try (var response = call.execute()) {
+                if (response.code() != 200 || !window.equals(response.header("X-Miback-Window"))) return null;
+                return response.header("X-Miback-Presence");
+            }
+        });
+    }
 
     /** 旧版电脑端的普通 HEAD 只返回长度。缺少摘要时保持原来的 PUT 流程。 */
     private static boolean samePart(String path, long size, String digest) {
@@ -405,7 +428,7 @@ public class WebdavFileHelp {
         var paired = ConfigHelp.getString("pc_paired_addr", "");
         var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
         var digest = pc ? com.suileyan.upload.PartHashes.get(localFile) : null;
-        if (digest != null && samePart(remotePath, fileSize, digest)) {
+        if (digest != null && needsDigest(remotePath, localFile) && samePart(remotePath, fileSize, digest)) {
             LogHelp.i(TAG, "电脑分片 SHA-256 一致，跳过上传: " + remotePath);
             if (cb != null) {
                 cb.onProgress(taskId, fileSize, fileSize);
