@@ -1444,6 +1444,8 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 
 	case r.URL.Path == "/api/inspect" && r.Method == "GET":
 		inspectHandler(w, r)
+	case r.URL.Path == "/api/log/export":
+		exportLogs(w, r)
 	case r.URL.Path == "/api/log" && r.Method == "GET":
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		logMu.Lock()
@@ -1823,7 +1825,10 @@ const indexHTML = `<!DOCTYPE html>
   <div id="reports" style="overflow-wrap:anywhere"></div>
  </div>
  <div class="card">
-  <h2>传输日志</h2>
+  <div class="row" style="justify-content:space-between"><h2>传输日志</h2>
+   <button class="small plain" onclick="location.href='/api/log/export'">导出脱敏日志 ZIP</button>
+  </div>
+  <p class="hint">仅导出电脑端可用日志，隐藏路径、设备名和地址。</p>
   <div id="log"></div>
  </div>
 </div>
