@@ -95,6 +95,7 @@ public class UploadReliabilityT {
         testLargeSchedule();
         testWebdavPut();
         testRestore();
+        testRestoreAbort();
         testPartHashes();
 
         System.out.println();
@@ -371,6 +372,48 @@ public class UploadReliabilityT {
             throw new AssertionError();
         } catch (CloudException e) {
             check("WebDAV cancel before replay", calls.get() == 1 && e.kind() == CloudException.Kind.LOCAL);
+        }
+    }
+
+    static void testRestoreAbort() throws Exception {
+        var dir = java.nio.file.Files.createTempDirectory("restore-abort").toFile();
+        var other = File.createTempFile("mibak_part", ".tmp", dir);
+        var fetching = new java.util.concurrent.CountDownLatch(2);
+        var stopped = new AtomicInteger();
+        try {
+            com.suileyan.upload.PartRestore.merge(dir, java.io.OutputStream.nullOutputStream(), 3, 3, 1,
+                    Collections.nCopies(3, "0".repeat(64)), (idx, file) -> {
+                        if (idx == 0) {
+                            if (!fetching.await(3, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError();
+                            java.nio.file.Files.writeString(file.toPath(), "x");
+                            return;
+                        }
+                        fetching.countDown();
+                        try {
+                            new java.util.concurrent.CountDownLatch(1).await(10, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            // 模拟中断后网络库仍在收尾、写入最后一批字节。
+                            java.nio.file.Files.writeString(file.toPath(), "y");
+                            stopped.incrementAndGet();
+                        }
+                    });
+            throw new AssertionError();
+        } catch (java.io.IOException e) {
+            check("restore drains prefetch before returning checksum error",
+                    e.getMessage().contains("SHA-256 mismatch") && stopped.get() == 2);
+            check("restore leaves only unrelated files", dir.list().length == 1 && other.isFile());
+        }
+        try {
+            Thread.currentThread().interrupt();
+            com.suileyan.upload.PartRestore.merge(dir, java.io.OutputStream.nullOutputStream(), 1, 1, 1,
+                    (idx, file) -> new java.util.concurrent.CountDownLatch(1).await(10, java.util.concurrent.TimeUnit.SECONDS));
+            throw new AssertionError();
+        } catch (InterruptedException e) {
+            check("interrupted restore preserves interrupt and drains files",
+                    Thread.interrupted() && dir.list().length == 1 && other.isFile());
+        } finally {
+            other.delete();
+            dir.delete();
         }
     }
 

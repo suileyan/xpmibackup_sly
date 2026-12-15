@@ -11,7 +11,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** 有界预取，输出顺序与清单一致。异常时由最后退出的下载线程回收未消费文件。 */
+/** 有界预取，输出顺序与清单一致。返回前等待下载线程回收本次请求的未消费文件。 */
 public final class PartRestore {
     private PartRestore() {}
 
@@ -69,8 +69,28 @@ public final class PartRestore {
         } catch (ExecutionException e) {
             if (e.getCause() instanceof Exception cause) throw cause;
             throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw e;
         } finally {
             pool.shutdownNow();
+            // 宿主可能返回即退出，必须等待 terminated() 完成。超时的下载仍由其线程
+            // 退出时清理，不能抢先删除仍被写入的路径，也不扫描其他恢复任务的文件。
+            var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            boolean interrupted = Thread.interrupted();
+            try {
+                while (!pool.isTerminated()) {
+                    var remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) break;
+                    try {
+                        if (pool.awaitTermination(remaining, TimeUnit.NANOSECONDS)) break;
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
         }
     }
 }
