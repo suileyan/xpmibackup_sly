@@ -9,21 +9,23 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 )
 
 // 深度校验和导出均不变更备份树中的任何文件。队列串行以限制磁盘竞争。
 type mergeJob struct {
-	root       string
-	temp       string
-	VerifyOnly bool   `json:"verifyOnly"`
-	Path       string `json:"path"`
-	Output     string `json:"output"`
-	Done       int64  `json:"done"`
-	Total      int64  `json:"total"`
-	Status     string `json:"status"`
-	Error      string `json:"error"`
+	root                          string
+	temp                          string
+	autoRequests, checkedRequests uint64
+	VerifyOnly                    bool   `json:"verifyOnly"`
+	Path                          string `json:"path"`
+	Output                        string `json:"output"`
+	Done                          int64  `json:"done"`
+	Total                         int64  `json:"total"`
+	Status                        string `json:"status"`
+	Error                         string `json:"error"`
 }
 
 type mergeQueue struct {
@@ -49,7 +51,7 @@ func autoMerge(localManifest string) {
 	root := davRoot()
 	rel, err := filepath.Rel(root, strings.TrimSuffix(localManifest, inspectSuffix))
 	if err == nil {
-		err = exports.submit(root, rel, false)
+		err = exports.enqueue(root, rel, false, true)
 	}
 	if err != nil {
 		logf("合并未入队 %s: %v", localManifest, err)
@@ -107,6 +109,10 @@ func newMergeJob(root, rel string, verifyOnly bool) (*mergeJob, error) {
 }
 
 func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
+	return q.enqueue(root, rel, verifyOnly, false)
+}
+
+func (q *mergeQueue) enqueue(root, rel string, verifyOnly, automatic bool) error {
 	root = filepath.Clean(root)
 	job, err := newMergeJob(root, rel, verifyOnly)
 	if err != nil {
@@ -123,10 +129,18 @@ func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
 		}
 	}
 	if duplicate(q.current) {
+		if automatic {
+			// 当前任务已经持久化，重启时也会重读最新清单。
+			q.current.autoRequests++
+			return nil
+		}
 		return fmt.Errorf("任务正在执行")
 	}
 	for _, j := range q.pending {
 		if duplicate(j) {
+			if automatic {
+				return nil
+			}
 			return fmt.Errorf("正在排队")
 		}
 	}
@@ -186,6 +200,10 @@ func (q *mergeQueue) run() {
 			j.Status = "已合并"
 		}
 		q.last, q.current = j, nil
+		// 最后一次核对覆盖了之前的相同清单。失败或核对后收到的新请求合为一次重跑。
+		if j.autoRequests > 0 && (err != nil || j.autoRequests != j.checkedRequests) {
+			q.pending = append(q.pending, &mergeJob{root: j.root, Path: j.Path, Output: j.Output})
+		}
 		if !j.VerifyOnly {
 			if err := q.saveLocked(j.root); err != nil {
 				j.Error += fmt.Sprintf(" 更新队列失败，重启后可能重复检查 %v", err)
@@ -231,12 +249,15 @@ func sameMergeInput(filename string, old os.FileInfo) bool {
 }
 
 // 只验证已有副本与本次清单是否一致。源分片的健康状况需另行检查。
-func checkExistingExport(final string, old os.FileInfo, manifest string, before os.FileInfo, m partManifest, progress mergeProgress) error {
+func checkExistingExport(final string, old os.FileInfo, unchanged func() bool, m partManifest, progress mergeProgress) error {
 	if !old.Mode().IsRegular() || old.Size() != m.Size {
 		return fmt.Errorf("%w，文件类型或长度不符", errOutputConflict)
 	}
 	if len(m.Checksums) == 0 {
 		progress("副本已存在，清单无哈希，未校验", 0, m.Size)
+		if !unchanged() {
+			return fmt.Errorf("校验期间清单变化，请重试")
+		}
 		return nil
 	}
 	progress("校验已有副本", 0, m.Size)
@@ -263,7 +284,7 @@ func checkExistingExport(final string, old os.FileInfo, manifest string, before 
 		done += n
 		progress("校验已有副本", done, m.Size)
 	}
-	if !sameMergeInput(final, old) || !sameMergeInput(manifest, before) {
+	if !sameMergeInput(final, old) || !unchanged() {
 		return fmt.Errorf("校验期间副本或清单变化，请重试")
 	}
 	progress("副本已存在，校验一致", done, m.Size)
@@ -286,13 +307,20 @@ func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
 	}
 	name := filepath.Base(rel)
 	manifest := filepath.Join(dir, name+inspectSuffix)
-	before, err := os.Lstat(manifest)
-	if err != nil {
-		return err
-	}
 	m, err := readPartManifest(manifest)
 	if err != nil {
 		return err
+	}
+	// WebDAV PUT 会替换文件，Android 重发时 createdTime 也会变。
+	// 比对所有解析并验证过的字段，包括每一片的摘要及其顺序。
+	unchanged := func() bool {
+		if q != nil {
+			q.mu.Lock()
+			j.checkedRequests = j.autoRequests
+			q.mu.Unlock()
+		}
+		latest, err := readPartManifest(manifest)
+		return err == nil && reflect.DeepEqual(latest, m)
 	}
 	status := "合并中"
 	var dst, final string
@@ -313,7 +341,7 @@ func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
 			}
 		}
 		if existing, err := os.Lstat(final); err == nil {
-			return checkExistingExport(final, existing, manifest, before, m, progress)
+			return checkExistingExport(final, existing, unchanged, m, progress)
 		} else if !os.IsNotExist(err) {
 			return err
 		}
@@ -403,7 +431,7 @@ func (q *mergeQueue) process(j *mergeJob, progress mergeProgress) error {
 			return fmt.Errorf("第 %d 片在读取期间变化", i)
 		}
 	}
-	if !sameMergeInput(manifest, before) {
+	if !unchanged() {
 		return fmt.Errorf("读取期间清单变化，请重新检查")
 	}
 	if verifyOnly {
