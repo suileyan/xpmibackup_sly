@@ -86,6 +86,14 @@ public final class RetryPolicy {
         }
     }
 
+    /** 分片线程会把原始 PUT 异常包装成 UploadException。只认实际响应码，不搜索路径或报错文本。 */
+    public static boolean insufficientStorage(Throwable error) {
+        for (int i = 0; i < 16 && error != null; i++, error = error.getCause()) {
+            if (error instanceof PutFailure failure) return failure.status == 507;
+        }
+        return false;
+    }
+
     /** 每次调用 put 都重新打开源文件。仅对幂等 PUT 使用，重试前不删除已有备份。 */
     public static void webdavPut(java.util.function.BooleanSupplier cancelled, Retryable<Integer> put)
             throws Exception {

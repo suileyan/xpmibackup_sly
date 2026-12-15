@@ -1,5 +1,7 @@
 package com.suileyan.comm;
 
+import com.suileyan.cloud.RetryPolicy;
+
 import java.io.File;
 import java.util.concurrent.Callable;
 import java.util.function.BooleanSupplier;
@@ -27,11 +29,17 @@ public final class BackupCompletion {
         boolean send(int code, String message);
     }
 
+    // 小米 DFS 的 204 是远端磁盘错误。NAS 服务会直接处理此错误，通用 -1 则会重新提交上传。
+    public static int hostFailureCode(Throwable cause) {
+        return RetryPolicy.insufficientStorage(cause) ? 204 : -1;
+    }
+
     /** 租约状态已更新。只有成功通知送达且宿主未取消时才允许后续清理。 */
-    public static boolean notifyHost(boolean committed, String failure, BooleanSupplier cancelled, Finish finish) {
+    public static boolean notifyHost(boolean committed, String failure, Throwable cause,
+                                     BooleanSupplier cancelled, Finish finish) {
         if (finish == null || cancelled.getAsBoolean()) return false;
         if (!committed) {
-            if (failure != null) finish.send(-1, failure);
+            if (failure != null) finish.send(hostFailureCode(cause), failure);
             return false;
         }
         return finish.send(0, "success") && !cancelled.getAsBoolean();

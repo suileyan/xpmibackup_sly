@@ -88,15 +88,20 @@ public class CloudFileHelp {
      */
     public static String upload(String localPath, String remoteDir) {
         try {
-            var localFile = new File(localPath);
-            if (shouldChunk(localFile.length())) {
-                return uploadChunked(localFile, remoteDir, null, "");
-            }
-            return uploadSingle(localPath, remoteDir);
+            return uploadOrThrow(localPath, remoteDir);
         } catch (Exception e) {
             logError("upload failed [type=" + currentType() + "]", e);
             return "ERROR: " + e.getMessage();
         }
+    }
+
+    /** end 前补传描述文件时保留原始错误类型，供宿主选择正确的失败流程。 */
+    public static String uploadOrThrow(String localPath, String remoteDir) throws Exception {
+        var localFile = new File(localPath);
+        if (shouldChunk(localFile.length())) {
+            return uploadChunked(localFile, remoteDir, null, "");
+        }
+        return uploadSingle(localPath, remoteDir);
     }
 
     /**
@@ -130,6 +135,7 @@ public class CloudFileHelp {
         var committed = false;
         boolean allowCleanup;
         var uploadError = (UploadError) null;
+        Exception failure = null;
         try {
             var localFile = new File(localPath);
             if (!localFile.exists()) {
@@ -153,6 +159,7 @@ public class CloudFileHelp {
             if (BackupCancel.isCancelledFor(requestAt)) return false;
             committed = true;
         } catch (UploadException ue) {
+            failure = ue;
             uploadError = ue.error();
             if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 LogHelp.i(TAG, "upload aborted by cancel: " + ue.error().message());
@@ -161,6 +168,7 @@ public class CloudFileHelp {
             logError("uploadWithProgress failed [type=" + currentType() + "]", ue);
             return false;
         } catch (Exception e) {
+            failure = e;
             uploadError = UploadErrorMapper.classify(e, taskId, leaseKey, -1);
             if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
                 LogHelp.i(TAG, "upload aborted by cancel: " + safeMsg(e));
@@ -172,7 +180,7 @@ public class CloudFileHelp {
             // 成功 → COMMITTED（此后允许删除本地源文件）；失败/取消 → FAILED（本地源文件一律保留）
             if (committed) UploadLeaseManager.shared().commit(leaseKey);
             else UploadLeaseManager.shared().release(leaseKey, uploadError);
-            allowCleanup = BackupCompletion.notifyHost(committed, uploadError == null ? null : uploadError.message(),
+            allowCleanup = BackupCompletion.notifyHost(committed, uploadError == null ? null : uploadError.message(), failure,
                     () -> BackupCancel.isCancelledFor(requestAt), cb == null ? null : (code, message) -> {
                         cb.onFinish(taskId, code, message);
                         return cb.finishDelivered();

@@ -650,7 +650,7 @@ public class AIDLHook {
         } catch (Exception e) {
             logError("mock upload failed", e);
             if (!com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) {
-                notifyProgressFinish(listener, taskId, -1, e.getMessage());
+                notifyProgressFinish(listener, taskId, com.suileyan.comm.BackupCompletion.hostFailureCode(e), e.getMessage());
             }
         } finally {
             closeQuietly(pfd);
@@ -1272,7 +1272,7 @@ public class AIDLHook {
         com.suileyan.comm.BackupCompletion.beforeEnd(end, descriptor, remotePresent,
                 () -> CloudFileHelp.sameDescriptor(remoteDir, descriptor), () -> {
                     if (com.suileyan.comm.BackupCancel.isCancelledFor(requestAt)) return false;
-                    var result = CloudFileHelp.upload(descriptor.getAbsolutePath(), remoteDir);
+                    var result = CloudFileHelp.uploadOrThrow(descriptor.getAbsolutePath(), remoteDir);
                     return result != null && !result.startsWith("ERROR:")
                             && !result.startsWith(CloudFileHelp.CANCELLED_RESULT);
                 });

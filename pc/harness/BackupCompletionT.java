@@ -1,4 +1,8 @@
 import com.suileyan.comm.BackupCompletion;
+import com.suileyan.cloud.CloudException;
+import com.suileyan.cloud.RetryPolicy;
+import com.suileyan.upload.UploadErrorMapper;
+import com.suileyan.upload.UploadException;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -51,16 +55,32 @@ public class BackupCompletionT {
         var events = new java.util.ArrayList<Integer>();
         var cancelled = new AtomicBoolean();
         BackupCompletion.Finish cb = (code, msg) -> events.add(code);
-        assert BackupCompletion.notifyHost(true, null, cancelled::get, cb);
-        assert !BackupCompletion.notifyHost(false, "failed", cancelled::get, cb);
-        assert !BackupCompletion.notifyHost(true, null, cancelled::get, null);
-        assert !BackupCompletion.notifyHost(true, null, cancelled::get, (code, msg) -> false);
-        assert !BackupCompletion.notifyHost(true, null, cancelled::get, (code, msg) -> {
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        try {
+            RetryPolicy.webdavPut(cancelled::get, () -> { calls.incrementAndGet(); return 507; });
+            throw new AssertionError("507 must fail");
+        } catch (CloudException e) {
+            assert calls.get() == 1;
+            assert BackupCompletion.hostFailureCode(e) == 204;
+            var part = new UploadException(UploadErrorMapper.classify(e, "task", "app.bak", 2), e);
+            assert !part.error().retryable();
+            assert !BackupCompletion.notifyHost(false, part.getMessage(), part, cancelled::get, cb);
+            assert events.equals(java.util.List.of(204)) : events;
+            assert !BackupCompletion.notifyHost(false, part.getMessage(), part, () -> true, cb);
+            assert events.equals(java.util.List.of(204)) : events;
+            events.clear();
+        }
+        assert BackupCompletion.hostFailureCode(new Exception("file HTTP 507")) == -1;
+        assert BackupCompletion.notifyHost(true, null, null, cancelled::get, cb);
+        assert !BackupCompletion.notifyHost(false, "failed", null, cancelled::get, cb);
+        assert !BackupCompletion.notifyHost(true, null, null, cancelled::get, null);
+        assert !BackupCompletion.notifyHost(true, null, null, cancelled::get, (code, msg) -> false);
+        assert !BackupCompletion.notifyHost(true, null, null, cancelled::get, (code, msg) -> {
             cancelled.set(true);
             return events.add(code);
         });
-        assert !BackupCompletion.notifyHost(true, null, cancelled::get, cb);
-        assert !BackupCompletion.notifyHost(false, "failed", cancelled::get, cb);
+        assert !BackupCompletion.notifyHost(true, null, null, cancelled::get, cb);
+        assert !BackupCompletion.notifyHost(false, "failed", null, cancelled::get, cb);
         assert events.equals(java.util.List.of(0, -1, 0)) : events;
         System.out.println("BackupCompletionT PASS");
     }
