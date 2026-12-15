@@ -1,5 +1,7 @@
 package com.suileyan.comm;
 
+import com.suileyan.cloud.CloudException;
+import com.suileyan.cloud.RetryPolicy;
 import com.suileyan.cloud.ProgressCallback;
 import com.suileyan.cloud.RemoteEntry;
 import com.suileyan.upload.PartPresence;
@@ -355,23 +357,13 @@ public class WebdavFileHelp {
     /** 上传本地文件到WebDAV（无进度回调） */
     public static String upload(String localPath, String remoteDir) throws Exception {
         var localFile = new File(localPath);
-        if (!localFile.exists()) throw new FileNotFoundException("file not found: " + localPath);
+        var requestAt = android.os.SystemClock.elapsedRealtime();
+        if (!localFile.isFile()) throw new FileNotFoundException("file not found: " + localPath);
         mkdirs(remoteDir);
         var remotePath = (remoteDir != null && !remoteDir.isEmpty() ? remoteDir + "/" : "") + localFile.getName();
-        LogHelp.i(TAG, "WebDAV upload start: " + remotePath + " size=" + localFile.length());
-        var requestBody = RequestBody.create(MediaType.parse("application/octet-stream"), localFile);
-        var request = newRequest(remoteUrl(remotePath)).put(requestBody).build();
-        try (var resp = getClient().newCall(request).execute()) {
-            var code = resp.code();
-            // 必须消费响应体，否则 OkHttp 关闭连接时可能抛 EIO 且无法复用连接（NEW-L-03）
-            if (resp.body() != null) resp.body().close();
-            if (code >= 200 && code < 300) {
-                LogHelp.i(TAG, "WebDAV upload done: " + remotePath + " size=" + localFile.length());
-                return "OK: " + remotePath + " (" + localFile.length() + " bytes)";
-            }
-            LogHelp.w(TAG, "WebDAV upload failed http=" + code + " path=" + remotePath);
-            return "ERROR: HTTP " + code;
-        }
+        var size = localFile.length();
+        putWithRetry(localPath, size, null, "", remotePath, null, requestAt);
+        return "OK: " + remotePath + " (" + size + " bytes)";
     }
 
     private static final String PART_DIGEST = "X-Miback-SHA256";
@@ -419,6 +411,7 @@ public class WebdavFileHelp {
      *  早期实现只 cb.onFinish(taskId, -1, ...) 而不抛，导致磁盘满/403/507 时
      *  整次备份被误判为成功（CRIT-02）。 */
     public static void uploadToWebdav(String localPath, ProgressCallback cb, String remoteDir, String taskId) throws Exception {
+        var requestAt = android.os.SystemClock.elapsedRealtime();
         var localFile = new File(localPath);
         if (!localFile.exists()) throw new FileNotFoundException("file not found: " + localPath);
 
@@ -440,47 +433,22 @@ public class WebdavFileHelp {
         if (!pc) mkdirs(remoteDir);
         LogHelp.i(TAG, "WebDAV backup upload start: " + remotePath + " size=" + fileSize);
 
-        // 第一次尝试：网络层异常（断网 / Wi-Fi 抖动 / 切到蜂窝后连不上内网）折算成 -1，留一次补救机会
-        var code = -1;
-        String netHint = null;
-        try {
-            code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
-        } catch (Exception e) {
-            netHint = networkHint(e);
-            LogHelp.w(TAG, "WebDAV upload 异常: " + e.getMessage()
-                    + (netHint == null ? "" : " | " + netHint) + " path=" + remotePath);
-        }
-
-        if (code < 0) {
-            // 纯网络失败：不删远端（够不着），直接再试一次
-            LogHelp.w(TAG, "WebDAV upload 网络失败，重试一次: " + remotePath);
-            try {
-                code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
-            } catch (Exception e) {
-                var again = networkHint(e);
-                if (again != null) netHint = again;
-                throw new java.io.IOException("WebDAV upload failed: " + e.getMessage()
-                        + (netHint == null ? "" : "（" + netHint + "）"), e);
-            }
-        } else if (code != 507 && (code >= 500 || code == 409 || code == 405)) {
-            // 配对电脑通过 rename 原子覆盖，删除旧文件会丢失上次成功的数据。
-            LogHelp.w(TAG, "WebDAV PUT HTTP " + code + " retry pc=" + pc + " path=" + remotePath);
-            if (!pc) {
-                // 部分 NAS 需要删除同名残片才能重新 PUT。
-                try {
-                    deleteFile(remotePath);
-                } catch (Exception ignored) {
-                }
-            }
-            code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
-        }
-
-        if (code < 200 || code >= 300) {
-            if (cb != null) cb.onFinish(taskId, -1, "HTTP " + code);
-            // 507 = 存储不足、403 = 无权限、401 = 凭据失效……一律上抛，禁止当成功
-            throw new java.io.IOException("WebDAV upload failed: HTTP " + code + " path=" + remotePath);
-        }
+        putWithRetry(localPath, fileSize, cb, taskId, remotePath, digest, requestAt);
         if (cb != null) cb.onFinish(taskId, 0, "success");
+    }
+
+    private static void putWithRetry(String localPath, long size, ProgressCallback cb, String taskId,
+                                     String remotePath, String digest, long requestAt) throws Exception {
+        try {
+            RetryPolicy.webdavPut(() -> BackupCancel.isCancelledFor(requestAt),
+                    () -> putOnce(localPath, size, cb, taskId, remotePath, digest));
+        } catch (CloudException e) {
+            var hint = networkHint(e);
+            if (hint != null && e.kind() == CloudException.Kind.NETWORK) {
+                throw new CloudException(e.kind(), e.getMessage() + "（" + hint + "）", e);
+            }
+            throw e;
+        }
     }
 
     /**
@@ -523,7 +491,7 @@ public class WebdavFileHelp {
 
     /** 单次 PUT（自带输入流），返回 HTTP 码；调用方负责重试策略 */
     private static int putOnce(String localPath, long fileSize, ProgressCallback cb,
-                               String taskId, String remotePath, String digest) throws java.io.IOException {
+                               String taskId, String remotePath, String digest) throws java.io.IOException, CloudException {
         // try-with-resources 保证异常时 fis 被关闭，避免文件句柄泄漏
         try (var fis = new FileInputStream(localPath)) {
             var progressBody = new ProgressRequestBody(fis, fileSize, cb, taskId);
@@ -532,12 +500,18 @@ public class WebdavFileHelp {
             try (var resp = getClient().newCall(request.build()).execute()) {
                 var code = resp.code();
                 // 必须消费 response body，否则 OkHttp 关闭连接时会抛出 EIO 异常
-                if (resp.body() != null) resp.body().string();
+                if (resp.body() != null) resp.body().close();
                 LogHelp.i(TAG, "WebDAV backup upload " + (code >= 200 && code < 300 ? "done" : "failed http=" + code)
                         + ": " + remotePath + " size=" + fileSize);
                 return code;
             }
+        } catch (SourceReadFailure e) {
+            throw new CloudException(CloudException.Kind.LOCAL, e);
         }
+    }
+
+    private static final class SourceReadFailure extends java.io.IOException {
+        SourceReadFailure(java.io.IOException cause) { super(cause); }
     }
 
     /** 带进度回调的RequestBody */
@@ -557,6 +531,10 @@ public class WebdavFileHelp {
         @Override
         public MediaType contentType() { return MediaType.parse("application/octet-stream"); }
 
+        // 每次 PUT 绑定独立文件流，禁止 OkHttp 在流已消费后自动重放。
+        @Override
+        public boolean isOneShot() { return true; }
+
         @Override
         public long contentLength() { return totalSize; }
 
@@ -568,7 +546,13 @@ public class WebdavFileHelp {
                 var totalWritten = 0L;
                 var lastReportTime = 0L;
                 var read = 0L;
-                while ((read = source.read(buffer, BUFFER_SIZE)) != -1) {
+                while (true) {
+                    try {
+                        read = source.read(buffer, BUFFER_SIZE);
+                    } catch (java.io.IOException e) {
+                        throw new SourceReadFailure(e);
+                    }
+                    if (read == -1) break;
                     sink.write(buffer, read);
                     totalWritten += read;
                     var now = System.currentTimeMillis();

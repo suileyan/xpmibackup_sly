@@ -1,4 +1,6 @@
 import com.suileyan.cloud.CloudException;
+import com.suileyan.cloud.RetryPolicy;
+import com.suileyan.upload.UploadErrorMapper;
 import com.suileyan.upload.Clock;
 import com.suileyan.upload.DeleteDecision;
 import com.suileyan.upload.DeleteGuard;
@@ -91,6 +93,7 @@ public class UploadReliabilityT {
         testLeaseExpiry();
         testFailFast();
         testLargeSchedule();
+        testWebdavPut();
         testRestore();
         testPartHashes();
 
@@ -332,6 +335,43 @@ public class UploadReliabilityT {
             }
         }
         dir.delete();
+    }
+
+    static void testWebdavPut() throws Exception {
+        var calls = new AtomicInteger();
+        RetryPolicy.webdavPut(() -> false, () -> {
+            if (calls.incrementAndGet() == 1) throw new java.io.IOException("unexpected end of stream on http://pc/");
+            return 201;
+        });
+        check("WebDAV transient PUT recovered", calls.get() == 2);
+        calls.set(0);
+        try {
+            RetryPolicy.webdavPut(() -> false, () -> {
+                calls.incrementAndGet();
+                throw new java.io.IOException("unexpected end of stream on http://pc/");
+            });
+            throw new AssertionError();
+        } catch (CloudException e) {
+            check("WebDAV exhausted PUT stays retryable", calls.get() == 4
+                    && e.kind() == CloudException.Kind.NETWORK
+                    && UploadErrorMapper.classify(e, "task", "demo", 4).retryable());
+        }
+        for (int code : new int[]{401, 403, 405, 409, 507}) {
+            calls.set(0);
+            try {
+                RetryPolicy.webdavPut(() -> false, () -> { calls.incrementAndGet(); return code; });
+                throw new AssertionError();
+            } catch (CloudException e) {
+                check("WebDAV permanent HTTP " + code, calls.get() == 1 && !RetryPolicy.isRetryable(e));
+            }
+        }
+        calls.set(0);
+        try {
+            RetryPolicy.webdavPut(() -> calls.get() > 0, () -> { calls.incrementAndGet(); return 503; });
+            throw new AssertionError();
+        } catch (CloudException e) {
+            check("WebDAV cancel before replay", calls.get() == 1 && e.kind() == CloudException.Kind.LOCAL);
+        }
     }
 
     static void testRestore() throws Exception {

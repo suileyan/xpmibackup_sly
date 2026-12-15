@@ -32,6 +32,12 @@ public final class RetryPolicy {
      * 网络错误与远端 5xx/429 可重试；认证过期/本地错误/参数错误不可重试
      */
     private static boolean retryable(Exception e) {
+        if (e instanceof PutFailure failure) {
+            return switch (failure.status) {
+                case 408, 429, 500, 502, 503, 504 -> true;
+                default -> false;
+            };
+        }
         if (e instanceof CloudException) {
             var kind = ((CloudException) e).kind();
             if (kind == CloudException.Kind.NETWORK) return true;
@@ -68,6 +74,45 @@ public final class RetryPolicy {
         if (message == null) return false;
         var m = message.toUpperCase(java.util.Locale.ROOT);
         return HTTP_429_PATTERN.matcher(m).find() || HTTP_5XX_PATTERN.matcher(m).find();
+    }
+
+    // 独立保存状态码，防止误判路径中的数字，尤其是 507 不应重试。
+    private static final class PutFailure extends CloudException {
+        final int status;
+
+        PutFailure(int status) {
+            super(Kind.REMOTE, "WebDAV upload failed: HTTP " + status);
+            this.status = status;
+        }
+    }
+
+    /** 每次调用 put 都重新打开源文件。仅对幂等 PUT 使用，重试前不删除已有备份。 */
+    public static void webdavPut(java.util.function.BooleanSupplier cancelled, Retryable<Integer> put)
+            throws Exception {
+        retry(4, 1000, () -> {
+            if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) {
+                throw new CloudException(CloudException.Kind.LOCAL, "WebDAV upload cancelled");
+            }
+            try {
+                int status = put.run();
+                if (status < 200 || status >= 300) throw new PutFailure(status);
+                return null;
+            } catch (java.io.IOException e) {
+                // 普通 IO 会被 AbstractCloudProvider 包装为 REMOTE，丢失断网重试语义。
+                if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()
+                        || e instanceof java.io.FileNotFoundException
+                        || e instanceof java.net.ProtocolException
+                        || e instanceof javax.net.ssl.SSLHandshakeException
+                        || e instanceof javax.net.ssl.SSLPeerUnverifiedException
+                        || "Canceled".equalsIgnoreCase(e.getMessage())
+                        || (e instanceof java.io.InterruptedIOException
+                            && !(e instanceof java.net.SocketTimeoutException)
+                            && !"timeout".equalsIgnoreCase(e.getMessage()))) {
+                    throw new CloudException(CloudException.Kind.LOCAL, e);
+                }
+                throw new CloudException(CloudException.Kind.NETWORK, e);
+            }
+        });
     }
 
     public static <T> T retry(int maxAttempts, long baseSleepMillis, Retryable<T> action) throws Exception {
