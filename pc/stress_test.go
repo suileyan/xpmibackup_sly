@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,9 @@ func TestDAVStress(t *testing.T) {
 	count, single := 32, int64(2<<20)
 	if os.Getenv("MIBACK_STRESS") == "1" {
 		count, single = 11200, (1<<30)+123
+	}
+	if os.Getenv("MIBACK_SOAK") == "1" {
+		single = (2 << 30) + 123
 	}
 	dir := t.TempDir()
 	davFS.mu.Lock()
@@ -189,4 +193,30 @@ func (stressBytes) Read(p []byte) (int, error) {
 		p[i] = byte(i)
 	}
 	return len(p), nil
+}
+
+// MIBACK_SOAK=1 go test -run TestDAVSoak -v -count=1 -timeout 1h .
+// 每轮独立目录，子测试结束即回收，避免按轮数累积磁盘占用。
+func TestDAVSoak(t *testing.T) {
+	if os.Getenv("MIBACK_SOAK") != "1" {
+		t.Skip("opt-in")
+	}
+	t.Setenv("MIBACK_STRESS", "0")
+	baseline := runtime.NumGoroutine()
+	var initial uint64
+	for i := 0; i < 20; i++ {
+		if !t.Run(fmt.Sprintf("cycle%02d", i), TestDAVStress) {
+			return
+		}
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		if i == 0 {
+			initial = m.HeapAlloc
+		}
+		t.Logf("goroutines=%d heap=%d", runtime.NumGoroutine(), m.HeapAlloc)
+		if runtime.NumGoroutine() > baseline+16 || m.HeapAlloc > initial+64<<20 {
+			t.Fatal("resource growth after cleanup")
+		}
+	}
 }
