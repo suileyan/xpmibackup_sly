@@ -50,6 +50,7 @@ public final class BackupActivity {
     private final Timer waiting = new Timer();
     private boolean descriptor, end;
     private int uploaded, failed;
+    private final java.util.Set<String> unresolved = new java.util.HashSet<>();
 
     public void queued(String id, String file, long now) {
         active.put(id, new Task(file, now));
@@ -74,10 +75,12 @@ public final class BackupActivity {
         var task = active.remove(id);
         if (task == null) return "忽略过期任务";
         if (success) {
+            unresolved.remove(task.file);
             uploaded++;
             descriptor |= "descript.xml".equals(task.file);
             end |= "end".equals(task.file);
         } else {
+            unresolved.add(task.file);
             failed++;
         }
         waiting.reset(now);
@@ -97,7 +100,7 @@ public final class BackupActivity {
             if (level > 0) result.add(new Alert(t.phase, "task=" + entry.getKey() + " file=" + t.file
                     + " bytes=" + t.current + "/" + t.total + " idleMs=" + (now - t.since) + summary(), level));
         }
-        if (active.isEmpty() && !end && failed == 0) {
+        if (active.isEmpty() && !end && unresolved.isEmpty()) {
             var level = waiting.due(now);
             if (level > 0) result.add(new Alert(descriptor ? "等待宿主发送 end" : "等待下一项或 descript.xml",
                     "idleMs=" + (now - waiting.since) + summary(), level));
@@ -106,6 +109,6 @@ public final class BackupActivity {
     }
 
     public boolean done() {
-        return active.isEmpty() && (end || failed > 0 || waiting.reported == 5);
+        return active.isEmpty() && (end || !unresolved.isEmpty() || waiting.reported == 5);
     }
 }

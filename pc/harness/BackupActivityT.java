@@ -31,6 +31,14 @@ public class BackupActivityT {
         session.queued("failure", "three.bak", 0);
         session.finish("failure", false, 10);
         assert session.done() && session.poll(800_000).isEmpty();
+        session = new BackupActivity();
+        session.queued("a", "one.bak", 0);
+        session.queued("b", "two.bak", 0);
+        session.finish("a", false, 10);
+        session.queued("retry", "one.bak", 20);
+        session.finish("retry", true, 30);
+        session.finish("b", true, 40);
+        assert !session.done() && session.poll(60040).size() == 1;
         System.out.println("BackupActivityT PASS");
     }
 }
