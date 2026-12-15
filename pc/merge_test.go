@@ -50,7 +50,7 @@ func TestMergePreservesInputs(t *testing.T) {
 			}
 			done = n
 		}
-		if err := mergeFile(root, rel, update); err != nil {
+		if err := processParts(root, rel, false, update); err != nil {
 			t.Fatal(err)
 		}
 		final := filepath.Join(root+"-merged", rel)
@@ -66,7 +66,7 @@ func TestMergePreservesInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 		var status string
-		if err := mergeFile(root, rel, func(s string, n, total int64) { status, done = s, n }); err != nil {
+		if err := processParts(root, rel, false, func(s string, n, total int64) { status, done = s, n }); err != nil {
 			t.Fatal(err)
 		}
 		if !sameMergeInput(final, before) || (v == 1 && (status != "副本已存在，清单无哈希，未校验" || done != 0)) || (v == 2 && (status != "副本已存在，校验一致" || done != 7)) {
@@ -95,7 +95,7 @@ func TestMergeRejectBadInput(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := mergeFile(root, rel, func(_ string, n, total int64) {
+			err := processParts(root, rel, false, func(_ string, n, total int64) {
 				if n != total {
 					return
 				}
@@ -182,10 +182,10 @@ func TestMergeControl(t *testing.T) {
 
 func TestExistingExportChangedDuringCheck(t *testing.T) {
 	root, rel := mergeFixture(t, 2)
-	if err := mergeFile(root, rel, func(string, int64, int64) {}); err != nil {
+	if err := processParts(root, rel, false, func(string, int64, int64) {}); err != nil {
 		t.Fatal(err)
 	}
-	err := mergeFile(root, rel, func(status string, n, total int64) {
+	err := processParts(root, rel, false, func(status string, n, total int64) {
 		if status == "校验已有副本" && n == total {
 			if err := os.WriteFile(filepath.Join(root, rel)+inspectSuffix, []byte("{}"), 0600); err != nil {
 				t.Fatal(err)

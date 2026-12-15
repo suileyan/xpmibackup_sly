@@ -85,6 +85,7 @@ func (s *sessionSummary) describe(now time.Time) {
 	case s.ActiveUploads > 0:
 		s.Active = true
 		s.Mergeable = []string{}
+		s.Verifiable = nil
 		s.Phase = "正在接收"
 		if s.resumed {
 			s.Phase = "继续上传"

@@ -13,15 +13,16 @@ import (
 	"sync"
 )
 
-// 仅导出完整副本，不变更备份树中的任何文件。队列串行以限制磁盘竞争。
+// 深度校验和导出均不变更备份树中的任何文件。队列串行以限制磁盘竞争。
 type mergeJob struct {
-	root   string
-	Path   string `json:"path"`
-	Output string `json:"output"`
-	Done   int64  `json:"done"`
-	Total  int64  `json:"total"`
-	Status string `json:"status"`
-	Error  string `json:"error"`
+	root       string
+	VerifyOnly bool   `json:"verifyOnly"`
+	Path       string `json:"path"`
+	Output     string `json:"output"`
+	Done       int64  `json:"done"`
+	Total      int64  `json:"total"`
+	Status     string `json:"status"`
+	Error      string `json:"error"`
 }
 
 type mergeQueue struct {
@@ -43,7 +44,7 @@ func autoMerge(localManifest string) {
 	root := davRoot()
 	rel, err := filepath.Rel(root, strings.TrimSuffix(localManifest, inspectSuffix))
 	if err == nil {
-		err = exports.submit(root, rel)
+		err = exports.submit(root, rel, false)
 	}
 	if err != nil {
 		logf("合并未入队 %s: %v", localManifest, err)
@@ -61,10 +62,10 @@ func mergeHandler(w http.ResponseWriter, r *http.Request) {
 	case "POST":
 		var req struct{ Dir, Name string }
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req) != nil || !filepath.IsLocal(req.Name) || filepath.Base(req.Name) != req.Name || req.Name == "." || (req.Dir != "" && !filepath.IsLocal(req.Dir)) {
-			http.Error(w, "无效合并路径", 400)
+			http.Error(w, "无效任务路径", 400)
 			return
 		}
-		if err := exports.submit(davRoot(), filepath.Join(req.Dir, req.Name)); err != nil {
+		if err := exports.submit(davRoot(), filepath.Join(req.Dir, req.Name), r.URL.Path == "/api/verify"); err != nil {
 			http.Error(w, err.Error(), 409)
 			return
 		}
@@ -74,27 +75,33 @@ func mergeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (q *mergeQueue) submit(root, rel string) error {
+func (q *mergeQueue) submit(root, rel string, verifyOnly bool) error {
 	root = filepath.Clean(root)
 	if !filepath.IsAbs(root) || filepath.Dir(root) == root || !filepath.IsLocal(rel) || rel == "." || strings.Contains(rel, ":") {
 		return fmt.Errorf("请使用独立的备份目录和有效的相对路径")
 	}
 	path := filepath.ToSlash(rel)
-	output := filepath.Join(root+"-merged", rel)
+	output := ""
+	if !verifyOnly {
+		output = filepath.Join(root+"-merged", rel)
+	}
+	duplicate := func(j *mergeJob) bool {
+		return j != nil && j.root == root && j.Path == path && j.VerifyOnly == verifyOnly
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.current != nil && q.current.Output == output {
-		return fmt.Errorf("正在合并")
+	if duplicate(q.current) {
+		return fmt.Errorf("任务正在执行")
 	}
 	for _, j := range q.pending {
-		if j.Output == output {
+		if duplicate(j) {
 			return fmt.Errorf("正在排队")
 		}
 	}
 	if len(q.pending) >= 1024 {
-		return fmt.Errorf("合并队列已满")
+		return fmt.Errorf("任务队列已满")
 	}
-	q.pending = append(q.pending, &mergeJob{root: root, Path: path, Output: output})
+	q.pending = append(q.pending, &mergeJob{root: root, Path: path, Output: output, VerifyOnly: verifyOnly})
 	if len(q.pending) == 1 && q.current == nil {
 		go q.run()
 	}
@@ -112,8 +119,11 @@ func (q *mergeQueue) run() {
 		q.pending = q.pending[1:]
 		q.current = j
 		j.Status = "合并中"
+		if j.VerifyOnly {
+			j.Status = "深度校验中"
+		}
 		q.mu.Unlock()
-		err := mergeFile(j.root, j.Path, func(status string, done, total int64) {
+		err := processParts(j.root, j.Path, j.VerifyOnly, func(status string, done, total int64) {
 			q.mu.Lock()
 			j.Status, j.Done, j.Total = status, done, total
 			q.mu.Unlock()
@@ -121,17 +131,26 @@ func (q *mergeQueue) run() {
 		q.mu.Lock()
 		if err != nil {
 			j.Status = "失败"
+			if j.VerifyOnly {
+				j.Status = "深度校验失败"
+			}
 			if errors.Is(err, errOutputConflict) {
 				j.Status = "副本冲突"
 			}
 			j.Error = err.Error()
+		} else if j.VerifyOnly {
+			j.Status = "分片 SHA-256 校验通过"
 		} else if j.Status == "合并中" {
 			j.Status = "已合并"
 		}
 		q.last, q.current = j, nil
 		empty := len(q.pending) == 0
 		q.mu.Unlock()
-		logf("合并 %s %s %s", j.Status, j.Output, j.Error)
+		if j.VerifyOnly {
+			logf("深度校验 %s %s %s", j.Status, j.Path, j.Error)
+		} else {
+			logf("合并 %s %s %s", j.Status, j.Output, j.Error)
+		}
 		if empty {
 			return
 		}
@@ -204,7 +223,7 @@ func checkExistingExport(final string, old os.FileInfo, manifest string, before 
 	return nil
 }
 
-func mergeFile(root, rel string, progress mergeProgress) error {
+func processParts(root, rel string, verifyOnly bool, progress mergeProgress) error {
 	dir, err := mergeDir(root, rel, false)
 	if err != nil {
 		return err
@@ -219,24 +238,33 @@ func mergeFile(root, rel string, progress mergeProgress) error {
 	if err != nil {
 		return err
 	}
-	progress("合并中", 0, m.Size)
-	dst, err := mergeDir(root+"-merged", rel, true)
-	if err != nil {
-		return err
+	status := "合并中"
+	var dst, final string
+	if verifyOnly {
+		if len(m.Checksums) == 0 {
+			return fmt.Errorf("清单没有 SHA-256，无法进行深度校验")
+		}
+		status = "深度校验中"
+	} else {
+		dst, err = mergeDir(root+"-merged", rel, true)
+		if err != nil {
+			return err
+		}
+		final = filepath.Join(dst, name)
+		if existing, err := os.Lstat(final); err == nil {
+			return checkExistingExport(final, existing, manifest, before, m, progress)
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		free, err := freeSpaceAt(dst)
+		if err != nil {
+			return err
+		}
+		if free < uint64(m.Size) {
+			return fmt.Errorf("合并需要 %s，剩余 %s", human(m.Size), human(int64(free)))
+		}
 	}
-	final := filepath.Join(dst, name)
-	if existing, err := os.Lstat(final); err == nil {
-		return checkExistingExport(final, existing, manifest, before, m, progress)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	free, err := freeSpaceAt(dst)
-	if err != nil {
-		return err
-	}
-	if free < uint64(m.Size) {
-		return fmt.Errorf("合并需要 %s，剩余 %s", human(m.Size), human(int64(free)))
-	}
+	progress(status, 0, m.Size)
 	part := func(i int) string { return filepath.Join(dir, fmt.Sprintf("%s.part%05d", name, i)) }
 	// 在写入首字节前确认所有分片齐全，尤其避免大文件到最后才发现缺片。
 	info := make([]os.FileInfo, m.Parts)
@@ -250,23 +278,32 @@ func mergeFile(root, rel string, progress mergeProgress) error {
 		}
 		info[i] = st
 	}
-	f, err := os.CreateTemp(dst, ".miback-*.merging")
-	if err != nil {
-		return err
+	var f *os.File
+	if !verifyOnly {
+		f, err = os.CreateTemp(dst, ".miback-*.merging")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
 	buf := make([]byte, 1<<20)
 	var done int64
 	for i, st := range info {
 		var out io.Writer = f
 		hash := sha256.New()
-		if len(m.Checksums) > 0 {
+		if verifyOnly {
+			out = hash
+		} else if len(m.Checksums) > 0 {
 			out = io.MultiWriter(f, hash)
 		}
 		in, err := os.Open(part(i))
 		if err != nil {
 			return err
+		}
+		if opened, err := in.Stat(); err != nil || !os.SameFile(opened, st) {
+			in.Close()
+			return fmt.Errorf("第 %d 片在读取前变化", i)
 		}
 		n, err := io.CopyBuffer(out, io.LimitReader(in, st.Size()+1), buf)
 		in.Close()
@@ -280,25 +317,30 @@ func mergeFile(root, rel string, progress mergeProgress) error {
 			return fmt.Errorf("第 %d 片 SHA-256 不符", i)
 		}
 		done += n
-		progress("合并中", done, m.Size)
+		progress(status, done, m.Size)
 	}
 	if done != m.Size {
 		return fmt.Errorf("文件长度不符")
 	}
-	if err := f.Sync(); err != nil {
-		return err
+	if !verifyOnly {
+		if err := f.Sync(); err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	// v1 没有内容哈希，至少要求合并期间没有分片被重传替换。
+	// 校验和合并均检查源文件是否被重传替换。
 	for i, old := range info {
 		if !sameMergeInput(part(i), old) {
-			return fmt.Errorf("第 %d 片在合并期间变化", i)
+			return fmt.Errorf("第 %d 片在读取期间变化", i)
 		}
 	}
 	if !sameMergeInput(manifest, before) {
-		return fmt.Errorf("合并期间清单变化，请重新检查")
+		return fmt.Errorf("读取期间清单变化，请重新检查")
+	}
+	if verifyOnly {
+		return nil
 	}
 	return publishMerge(f.Name(), final)
 }

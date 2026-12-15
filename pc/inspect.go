@@ -44,6 +44,7 @@ type backupReport struct {
 	End        bool     `json:"end"`
 	Active     bool     `json:"active"`
 	Mergeable  []string `json:"mergeable"`
+	Verifiable []string `json:"verifiable,omitempty"`
 	Updated    int64    `json:"updated"`
 }
 
@@ -234,6 +235,9 @@ func inspectDirectory(dir, rel string, entries []os.DirEntry, active bool) backu
 			invalid = true
 			valid = false
 			r.issue(fmt.Sprintf("%s 多出 %d 个分片或编号不规范", base, count-matched))
+		}
+		if valid && !active && len(m.Checksums) > 0 {
+			r.Verifiable = append(r.Verifiable, base)
 		}
 		if n, ok := sizes[base]; ok {
 			if n != m.Size {

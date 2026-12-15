@@ -1345,7 +1345,7 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		sessionsHandler(w, r)
 	case r.URL.Path == "/api/sessions/cleanup":
 		sessionCleanupHandler(w, r)
-	case r.URL.Path == "/api/merge":
+	case r.URL.Path == "/api/merge" || r.URL.Path == "/api/verify":
 		mergeHandler(w, r)
 	case r.URL.Path == "/api/merge/auto" && r.Method == "POST":
 		var req struct{ Enabled *bool }
@@ -1824,6 +1824,7 @@ const indexHTML = `<!DOCTYPE html>
   <h2>备份管理中心</h2>
   <p class="hint">启动时及每 6 小时自动回收已退出进程遗留超过 24 小时的备份接收临时文件，跳过正在上传的目录。</p>
   <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
+  <p class="hint">对含 SHA-256 的清单，可逐文件深度校验原分片。校验会读取所有分片，无需生成完整副本。</p>
   <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
   <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。</p>
   <div id="mergeState" style="overflow-wrap:anywhere" role="status"></div>
@@ -1865,9 +1866,9 @@ async function mergeStatus(){
   try {
     const {queued,current,last}=await (await fetch('/api/merge',{cache:'no-store'})).json();
     bar.hidden=!current;bar.max=current?.total||1;bar.value=current?.done||0;
-    label.textContent=[current?'合并中 '+current.path+' '+fmtBytes(current.done)+' / '+fmtBytes(current.total):'合并空闲',
-      '排队 '+queued,last?last.status+' '+last.output+' '+last.error:''].filter(Boolean).join(' · ');
-  }catch(e){label.textContent='暂时无法读取合并进度';bar.hidden=true}
+    label.textContent=[current?current.status+' '+current.path+' '+fmtBytes(current.done)+' / '+fmtBytes(current.total):'队列空闲',
+      '排队 '+queued,last?last.status+' '+(last.output||last.path)+' '+last.error:''].filter(Boolean).join(' · ');
+  }catch(e){label.textContent='暂时无法读取任务进度';bar.hidden=true}
   setTimeout(mergeStatus,2000);
 }
 mergeStatus();
@@ -1917,6 +1918,11 @@ async function inspectHistory(button){
         };card.append(clean);
       }
       for(const issue of row.issues||[]){const item=document.createElement('div');item.textContent=issue;card.append(item)}
+      for(const name of row.verifiable||[]){
+        const btn=document.createElement('button');btn.className='plain';btn.textContent='深度校验 '+name;
+        btn.onclick=async()=>{try{await postAction('/api/verify',{dir:row.dir,name});toast('深度校验已排队')}catch(e){toast(e.message)}};
+        card.append(btn);
+      }
       for(const name of row.mergeable||[]){
         const btn=document.createElement('button');btn.textContent='合并 '+name;
         btn.onclick=async()=>{try{await postAction('/api/merge',{dir:row.dir,name});toast('已加入合并队列')}catch(e){toast(e.message)}};
