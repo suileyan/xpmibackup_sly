@@ -30,6 +30,10 @@ var sessionTrack = struct {
 }{byDir: make(map[string]*sessionActivity)}
 
 func beginSessionPUT(local string) func(bool) {
+	return beginSessionTransfer(local, false)
+}
+
+func beginSessionTransfer(local string, probe bool) func(bool) {
 	dir := filepath.Dir(local)
 	sessionTrack.Lock()
 	a := sessionTrack.byDir[dir]
@@ -46,17 +50,22 @@ func beginSessionPUT(local string) func(bool) {
 		}
 		a = &sessionActivity{}
 		sessionTrack.byDir[dir] = a
-	} else if a.ActiveUploads == 0 && (a.failed || now.Sub(a.last) > sessionIdle) {
+	} else if !probe && a.ActiveUploads == 0 && (a.failed || now.Sub(a.last) > sessionIdle) {
 		a.resumed = true
 	}
 	a.ActiveUploads++
-	a.LastFile = filepath.Base(local)
-	a.last = now
+	if !probe {
+		a.LastFile = filepath.Base(local)
+		a.last = now
+	}
 	sessionTrack.Unlock()
 	return func(ok bool) {
 		sessionTrack.Lock()
 		defer sessionTrack.Unlock()
 		a.ActiveUploads--
+		if probe && !ok {
+			return
+		}
 		a.last = time.Now()
 		a.LastFile = filepath.Base(local)
 		if !ok {
@@ -70,6 +79,7 @@ func beginSessionPUT(local string) func(bool) {
 }
 
 type sessionSummary struct {
+	Transfer *transferStats `json:"transfer,omitempty"`
 	backupReport
 	sessionActivity
 	Phase      string `json:"phase"`
@@ -146,6 +156,13 @@ func sessionHistory(root string, now time.Time) ([]sessionSummary, []string) {
 		s := sessionSummary{backupReport: backupReport{Dir: dir, Status: "未确认", Issues: []string{}, Mergeable: []string{}}, sessionActivity: a}
 		s.describe(now)
 		result = append(result, s)
+	}
+	for i := range result {
+		stats, err := transfers.snapshot(root, result[i].Dir)
+		if err != nil {
+			warnings = append(warnings, "无法读取传输统计 "+result[i].Dir)
+		}
+		result[i].Transfer = stats
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].Updated > result[j].Updated })
 	return result, warnings

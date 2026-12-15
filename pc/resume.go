@@ -13,6 +13,8 @@ import (
 
 const partDigestHeader = "X-Miback-SHA256"
 
+var errPartDigest = errors.New("SHA-256 mismatch")
+
 // 校验成功后调用方才会将临时文件重命名。旧版客户端不携带摘要，沿用原来的 PUT。
 func receivePart(w http.ResponseWriter, r *http.Request, dst io.Writer, connKey string) (int64, error) {
 	expected := r.Header.Get(partDigestHeader)
@@ -23,7 +25,7 @@ func receivePart(w http.ResponseWriter, r *http.Request, dst io.Writer, connKey 
 	h := sha256.New()
 	n, err := copyReporting(io.MultiWriter(dst, h), r.Body, connKey, ctrl)
 	if err == nil && !strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expected) {
-		return n, errors.New("SHA-256 mismatch")
+		return n, errPartDigest
 	}
 	return n, err
 }
@@ -42,7 +44,11 @@ func servePartDigest(w http.ResponseWriter, r *http.Request, f *os.File, st os.F
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Length", strconv.FormatInt(n, 10))
-	w.Header().Set(partDigestHeader, hex.EncodeToString(h.Sum(nil)))
+	digest := hex.EncodeToString(h.Sum(nil))
+	w.Header().Set(partDigestHeader, digest)
+	if strings.EqualFold(r.Header.Get(partDigestHeader), digest) {
+		transfers.reuse(davRoot(), f.Name(), "same", n)
+	}
 	w.WriteHeader(http.StatusOK)
 	return true
 }

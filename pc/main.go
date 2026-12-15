@@ -588,7 +588,15 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		}
 		finishSession := beginSessionPUT(local)
 		uploadOK := false
-		defer func() { finishSession(uploadOK) }()
+		failure := "创建上传目录失败"
+		root := davRoot()
+		defer func() {
+			if uploadOK {
+				failure = ""
+			}
+			transfers.put(root, local, r, failure)
+			finishSession(uploadOK)
+		}()
 		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 			logf("PUT  FAIL mkdir %s (%v)", rel, err)
 			http.Error(w, "409 Conflict", http.StatusConflict)
@@ -599,6 +607,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		if r.ContentLength > 0 {
 			if free, ferr := freeSpaceAt(filepath.Dir(local)); ferr == nil && uint64(r.ContentLength) > free {
 				logf("PUT  REJECT %s 空间不足 need=%d bytes free=%d bytes", rel, r.ContentLength, free)
+				failure = "接收盘空间不足"
 				http.Error(w, "507 Insufficient Storage", http.StatusInsufficientStorage)
 				return
 			}
@@ -617,6 +626,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		}
 		if err != nil {
 			logf("PUT  FAIL create %s (%v)", rel, err)
+			failure = "创建临时文件失败"
 			http.Error(w, "403 Forbidden", http.StatusForbidden)
 			return
 		}
@@ -633,6 +643,10 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			copyErr = closeErr
 		}
 		if copyErr != nil {
+			failure = "接收中断或写入失败"
+			if errors.Is(copyErr, errPartDigest) {
+				failure = "分片 SHA-256 不一致"
+			}
 			live.finishPUT(connKey, false)
 			_ = os.Remove(tmp)
 			logf("PUT  FAIL %s (%s)", rel, copyErr)
@@ -640,6 +654,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 			return
 		}
 		if err := os.Rename(tmp, local); err != nil {
+			failure = "发布接收文件失败"
 			_ = os.Remove(tmp)
 			live.finishPUT(connKey, false)
 			logf("PUT  FAIL %s (%s)", rel, err)
@@ -1910,6 +1925,12 @@ async function inspectHistory(button){
       const hint=document.createElement('p');hint.textContent=row.hint;card.append(hint);
       info.textContent=updated+' · 文件 '+row.files+' · 分片 '+row.parts+' · 清单 '+row.manifests+' · 描述文件 '+(row.descriptor?'有':'无')+' · end '+(row.end?'有':'无');card.append(info);
       if(row.lastFile) info.append(document.createElement('br'),'最近传输 '+row.lastFile+' · 在传 '+row.activeUploads+' · 本次运行失败 '+row.failures+' 次');
+      const stats=row.transfer;
+      if(stats){
+        info.append(document.createElement('br'),'累计上报重试 '+stats.retries+' 次 · 接收失败 '+stats.failures+' 次');
+        info.append(document.createElement('br'),'校验命中，预计节省传输 '+fmtBytes(stats.sameBytes+stats.crossBytes)+' · 同会话 '+fmtBytes(stats.sameBytes)+' · 跨会话 '+fmtBytes(stats.crossBytes)+'（含克隆 '+fmtBytes(stats.cloneBytes)+'）');
+        if(stats.failedFile)info.append(document.createElement('br'),'最近失败 '+stats.failedFile+' · '+stats.reason);
+      }
       if(row.staleTemps && !row.active){
         const clean=document.createElement('button');clean.className='small plain';clean.textContent='清理过期临时文件 ('+row.staleTemps+')';
         clean.onclick=async()=>{

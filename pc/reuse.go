@@ -68,15 +68,17 @@ func serveReuse(w http.ResponseWriter, r *http.Request, rel string) {
 		w.WriteHeader(409)
 		return
 	}
-	finish := beginSessionPUT(local)
-	ok := false
-	defer func() { finish(ok) }()
+	// 候选失效时客户端改走 PUT，探测本身不计上传失败。
+	finish := beginSessionTransfer(local, true)
+	hit := false
+	defer func() { finish(hit) }()
 	for _, dir := range dirs {
 		if r.Context().Err() != nil {
 			return
 		}
 		if mode := copyMatchingPart(filepath.Join(dir, filepath.Base(local)), local, size, digest, clonePart); mode != "" {
-			ok = true
+			hit = true
+			transfers.reuse(davRoot(), local, mode, size)
 			w.Header().Set("X-Miback-Reuse-Mode", mode)
 			w.Header().Set(partDigestHeader, digest)
 			w.Header().Set("X-Miback-Part-Length", length)

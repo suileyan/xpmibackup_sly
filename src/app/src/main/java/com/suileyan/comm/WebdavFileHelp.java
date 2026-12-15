@@ -395,7 +395,7 @@ public class WebdavFileHelp {
         var length = Long.toString(size);
         var builder = newRequest(remoteUrl(path));
         if (reuse) builder.post(RequestBody.create(null, new byte[0])).header("X-Miback-Reuse", digest);
-        else builder.head();
+        else builder.head().header(PART_DIGEST, digest);
         var request = builder
                 .header("X-Miback-Part-Length", length)
                 .header("Cache-Control", "no-cache").build();
@@ -421,8 +421,7 @@ public class WebdavFileHelp {
         var fileSize = localFile.length();
 
         var remotePath = (remoteDir != null && !remoteDir.isEmpty() ? remoteDir + "/" : "") + localFile.getName();
-        var paired = ConfigHelp.getString("pc_paired_addr", "");
-        var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
+        var pc = pairedPc();
         var digest = pc ? com.suileyan.upload.PartHashes.get(localFile) : null;
         var state = digest == null ? '0' : partState(remotePath, localFile);
         if (state != '0' && samePart(remotePath, fileSize, digest, state == '2')) {
@@ -441,11 +440,19 @@ public class WebdavFileHelp {
         if (cb != null) cb.onFinish(taskId, 0, "success");
     }
 
+    private static boolean pairedPc() {
+        var paired = ConfigHelp.getString("pc_paired_addr", "");
+        return !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
+    }
+
     private static void putWithRetry(String localPath, long size, ProgressCallback cb, String taskId,
                                      String remotePath, String digest, long requestAt) throws Exception {
         try {
+            // 多次重试共用标识。即使前几次请求没有到达电脑，也能统计实际重试次数。
+            var attempt = new java.util.concurrent.atomic.AtomicInteger();
+            var operation = pairedPc() ? java.util.UUID.randomUUID().toString() : null;
             RetryPolicy.webdavPut(() -> BackupCancel.isCancelledFor(requestAt),
-                    () -> putOnce(localPath, size, cb, taskId, remotePath, digest));
+                    () -> putOnce(localPath, size, cb, taskId, remotePath, digest, operation, attempt.getAndIncrement()));
         } catch (CloudException e) {
             var hint = networkHint(e);
             if (hint != null && e.kind() == CloudException.Kind.NETWORK) {
@@ -495,12 +502,16 @@ public class WebdavFileHelp {
 
     /** 单次 PUT（自带输入流），返回 HTTP 码；调用方负责重试策略 */
     private static int putOnce(String localPath, long fileSize, ProgressCallback cb,
-                               String taskId, String remotePath, String digest) throws java.io.IOException, CloudException {
+                               String taskId, String remotePath, String digest, String operation, int retries) throws java.io.IOException, CloudException {
         // try-with-resources 保证异常时 fis 被关闭，避免文件句柄泄漏
         try (var fis = new FileInputStream(localPath)) {
             var progressBody = new ProgressRequestBody(fis, fileSize, cb, taskId);
             var request = newRequest(remoteUrl(remotePath)).put(progressBody);
             if (digest != null) request.header(PART_DIGEST, digest);
+            if (operation != null && retries > 0) {
+                request.header("X-Miback-Operation", operation);
+                request.header("X-Miback-Retries", Integer.toString(retries));
+            }
             try (var resp = getClient().newCall(request.build()).execute()) {
                 var code = resp.code();
                 // 必须消费 response body，否则 OkHttp 关闭连接时会抛出 EIO 异常
