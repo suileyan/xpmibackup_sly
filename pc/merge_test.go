@@ -44,7 +44,7 @@ func TestMergePreservesInputs(t *testing.T) {
 	for _, v := range []int{1, 2} {
 		root, rel := mergeFixture(t, v)
 		done := int64(0)
-		update := func(n, total int64) {
+		update := func(_ string, n, total int64) {
 			if n < done || total != 7 {
 				t.Fatal(n, total)
 			}
@@ -61,8 +61,16 @@ func TestMergePreservesInputs(t *testing.T) {
 		if err != nil || len(files) != 3 {
 			t.Fatalf("原始文件变化 %v %v", files, err)
 		}
-		if err := mergeFile(root, rel, func(int64, int64) {}); err == nil {
-			t.Fatal("重复输出没有被拦截")
+		before, err := os.Stat(final)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status string
+		if err := mergeFile(root, rel, func(s string, n, total int64) { status, done = s, n }); err != nil {
+			t.Fatal(err)
+		}
+		if !sameMergeInput(final, before) || (v == 1 && (status != "副本已存在，清单无哈希，未校验" || done != 0)) || (v == 2 && (status != "副本已存在，校验一致" || done != 7)) {
+			t.Fatal("重复输出处理异常", v, status, done)
 		}
 	}
 }
@@ -87,7 +95,7 @@ func TestMergeRejectBadInput(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := mergeFile(root, rel, func(n, total int64) {
+			err := mergeFile(root, rel, func(_ string, n, total int64) {
 				if n != total {
 					return
 				}
@@ -160,5 +168,31 @@ func TestMergeControl(t *testing.T) {
 	}
 	wait("已合并")
 	autoMerge(filepath.Join(root, rel) + inspectSuffix)
-	wait("失败") // 自动任务也不会覆盖已有导出
+	wait("副本已存在，校验一致")
+	final := filepath.Join(root+"-merged", rel)
+	if err := os.WriteFile(final, []byte("abcdxyZ"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	autoMerge(filepath.Join(root, rel) + inspectSuffix)
+	wait("副本冲突")
+	if data, err := os.ReadFile(final); err != nil || string(data) != "abcdxyZ" {
+		t.Fatal("冲突副本被覆盖", err)
+	}
+}
+
+func TestExistingExportChangedDuringCheck(t *testing.T) {
+	root, rel := mergeFixture(t, 2)
+	if err := mergeFile(root, rel, func(string, int64, int64) {}); err != nil {
+		t.Fatal(err)
+	}
+	err := mergeFile(root, rel, func(status string, n, total int64) {
+		if status == "校验已有副本" && n == total {
+			if err := os.WriteFile(filepath.Join(root, rel)+inspectSuffix, []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err == nil || !strings.Contains(err.Error(), "清单变化") {
+		t.Fatal(err)
+	}
 }

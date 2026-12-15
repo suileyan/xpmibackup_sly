@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,6 +31,10 @@ type mergeQueue struct {
 }
 
 var exports mergeQueue
+
+var errOutputConflict = errors.New("已有副本冲突，已保留原件")
+
+type mergeProgress func(status string, done, total int64)
 
 func autoMerge(localManifest string) {
 	if !strings.HasSuffix(localManifest, inspectSuffix) {
@@ -108,12 +113,20 @@ func (q *mergeQueue) run() {
 		q.current = j
 		j.Status = "合并中"
 		q.mu.Unlock()
-		err := mergeFile(j.root, j.Path, func(done, total int64) { q.mu.Lock(); j.Done, j.Total = done, total; q.mu.Unlock() })
+		err := mergeFile(j.root, j.Path, func(status string, done, total int64) {
+			q.mu.Lock()
+			j.Status, j.Done, j.Total = status, done, total
+			q.mu.Unlock()
+		})
 		q.mu.Lock()
-		j.Status = "已合并"
 		if err != nil {
 			j.Status = "失败"
+			if errors.Is(err, errOutputConflict) {
+				j.Status = "副本冲突"
+			}
 			j.Error = err.Error()
+		} else if j.Status == "合并中" {
+			j.Status = "已合并"
 		}
 		q.last, q.current = j, nil
 		empty := len(q.pending) == 0
@@ -146,7 +159,52 @@ func mergeDir(root, rel string, create bool) (string, error) {
 	return dir, nil
 }
 
-func mergeFile(root, rel string, progress func(int64, int64)) error {
+func sameMergeInput(filename string, old os.FileInfo) bool {
+	st, err := os.Lstat(filename)
+	return err == nil && os.SameFile(old, st) && old.Size() == st.Size() && old.ModTime().Equal(st.ModTime())
+}
+
+// 只验证已有副本与本次清单是否一致。源分片的健康状况需另行检查。
+func checkExistingExport(final string, old os.FileInfo, manifest string, before os.FileInfo, m partManifest, progress mergeProgress) error {
+	if !old.Mode().IsRegular() || old.Size() != m.Size {
+		return fmt.Errorf("%w，文件类型或长度不符", errOutputConflict)
+	}
+	if len(m.Checksums) == 0 {
+		progress("副本已存在，清单无哈希，未校验", 0, m.Size)
+		return nil
+	}
+	progress("校验已有副本", 0, m.Size)
+	f, err := os.Open(final)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || !os.SameFile(st, old) {
+		return fmt.Errorf("校验前副本变化，请重试")
+	}
+	buf := make([]byte, 1<<20)
+	var done int64
+	for i, want := range m.Checksums {
+		h := sha256.New()
+		size := min(m.ChunkSize, m.Size-done)
+		n, err := io.CopyBuffer(h, io.LimitReader(f, size), buf)
+		if err != nil {
+			return err
+		}
+		if n != size || !strings.EqualFold(fmt.Sprintf("%x", h.Sum(nil)), want) {
+			return fmt.Errorf("%w，第 %d 片 SHA-256 不符", errOutputConflict, i)
+		}
+		done += n
+		progress("校验已有副本", done, m.Size)
+	}
+	if !sameMergeInput(final, old) || !sameMergeInput(manifest, before) {
+		return fmt.Errorf("校验期间副本或清单变化，请重试")
+	}
+	progress("副本已存在，校验一致", done, m.Size)
+	return nil
+}
+
+func mergeFile(root, rel string, progress mergeProgress) error {
 	dir, err := mergeDir(root, rel, false)
 	if err != nil {
 		return err
@@ -161,14 +219,14 @@ func mergeFile(root, rel string, progress func(int64, int64)) error {
 	if err != nil {
 		return err
 	}
-	progress(0, m.Size)
+	progress("合并中", 0, m.Size)
 	dst, err := mergeDir(root+"-merged", rel, true)
 	if err != nil {
 		return err
 	}
 	final := filepath.Join(dst, name)
-	if _, err := os.Lstat(final); err == nil {
-		return fmt.Errorf("输出已存在，保留已有文件")
+	if existing, err := os.Lstat(final); err == nil {
+		return checkExistingExport(final, existing, manifest, before, m, progress)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -222,7 +280,7 @@ func mergeFile(root, rel string, progress func(int64, int64)) error {
 			return fmt.Errorf("第 %d 片 SHA-256 不符", i)
 		}
 		done += n
-		progress(done, m.Size)
+		progress("合并中", done, m.Size)
 	}
 	if done != m.Size {
 		return fmt.Errorf("文件长度不符")
@@ -234,16 +292,12 @@ func mergeFile(root, rel string, progress func(int64, int64)) error {
 		return err
 	}
 	// v1 没有内容哈希，至少要求合并期间没有分片被重传替换。
-	same := func(filename string, old os.FileInfo) bool {
-		st, err := os.Lstat(filename)
-		return err == nil && os.SameFile(old, st) && old.Size() == st.Size() && old.ModTime().Equal(st.ModTime())
-	}
 	for i, old := range info {
-		if !same(part(i), old) {
+		if !sameMergeInput(part(i), old) {
 			return fmt.Errorf("第 %d 片在合并期间变化", i)
 		}
 	}
-	if !same(manifest, before) {
+	if !sameMergeInput(manifest, before) {
 		return fmt.Errorf("合并期间清单变化，请重新检查")
 	}
 	return publishMerge(f.Name(), final)
