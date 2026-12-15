@@ -1401,6 +1401,8 @@ func controlHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(live.snapshot())
 
+	case r.URL.Path == "/api/inspect" && r.Method == "GET":
+		inspectHandler(w, r)
 	case r.URL.Path == "/api/log" && r.Method == "GET":
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		logMu.Lock()
@@ -1760,6 +1762,12 @@ const indexHTML = `<!DOCTYPE html>
  </div>
 
  <div class="card">
+  <h2>备份完整性检查</h2>
+  <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
+  <button onclick="inspectHistory(this)">检查备份</button>
+  <div id="reports" style="overflow-wrap:anywhere"></div>
+ </div>
+ <div class="card">
   <h2>传输日志</h2>
   <div id="log"></div>
  </div>
@@ -1770,6 +1778,23 @@ const esc = s => (s||"").replace(/&/g,"&amp;").replace(/</g,"&lt;");
 // 控制面写操作必须带自定义头：浏览器会先发 CORS 预检，而本服务不返回 ACAO 头，
 // 跨站页面因此无法构造（防 CSRF，HIGH-08）
 const APIH = {"X-Mibackpc":"1"};
+async function inspectHistory(button){
+  const area=document.getElementById('reports'); button.disabled=true; area.textContent='检查中…';
+  try {
+    const res=await fetch('/api/inspect'); if(!res.ok)throw Error(await res.text());
+    const data=await res.json(); area.textContent=(data.warnings||[]).join(' · ');
+    if(!data.backups?.length)area.append(' 暂未发现备份。');
+    for(const row of data.backups||[]){
+      const card=document.createElement('details'), title=document.createElement('summary');
+      title.textContent=[row.status,row.dir,fmtBytes(row.bytes),row.issueCount+' 个问题'].join(' · ');
+      title.style.cssText='cursor:pointer;padding:12px 0';card.append(title);
+      const info=document.createElement('div');info.className='hint';
+      info.textContent='分片 '+row.parts+' · 清单 '+row.manifests+' · 描述文件 '+(row.descriptor?'有':'无')+' · end '+(row.end?'有':'无');card.append(info);
+      for(const issue of row.issues||[]){const item=document.createElement('div');item.textContent=issue;card.append(item)}
+      area.append(card);
+    }
+  } catch(e){area.textContent='检查失败 '+e.message} finally {button.disabled=false}
+}
 let lastPair = "";
 function toast(m){ const t=document.getElementById("toast"); t.textContent=m; t.classList.add("show");
   clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2200); }
