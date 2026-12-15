@@ -9,6 +9,7 @@ import com.suileyan.cloud.ProgressCallback;
 import com.suileyan.cloud.ProviderRegistry;
 import com.suileyan.cloud.RemoteEntry;
 import com.suileyan.upload.PartTask;
+import com.suileyan.upload.PartHashes;
 import com.suileyan.upload.PartUploadEngine;
 import com.suileyan.upload.UploadConfig;
 import com.suileyan.upload.UploadError;
@@ -500,6 +501,7 @@ public class CloudFileHelp {
                 var partFile = new File(tempDir, partFileName);
                 var submitted = false;
                 try {
+                    var digest = java.security.MessageDigest.getInstance("SHA-256");
                     var remaining = Math.min(chunkSize, fileSize - totalWritten);
                     try (var fos = new FileOutputStream(partFile)) {
                         while (remaining > 0) {
@@ -509,11 +511,13 @@ public class CloudFileHelp {
                             if (read == -1) {
                                 throw new java.io.EOFException("source truncated at " + totalWritten + " of " + fileSize);
                             }
+                            digest.update(buffer, 0, read);
                             fos.write(buffer, 0, read);
                             remaining -= read;
                             totalWritten += read;
                         }
                     }
+                    final var hash = PartHashes.hex(digest);
                     final var partSize = partFile.length();
                     final var partIndex = (int) i;
                     // 背压等待 + 提交由引擎负责（等待期间响应取消）；取不到额度返回 false → 已取消
@@ -550,6 +554,7 @@ public class CloudFileHelp {
                                             // 片级完成也不外抛：整项的 l0 由 uploadWithProgress 统一发
                                         }
                                     };
+                                    PartHashes.bind(task.partFile(), hash);
                                     var ok = uploadSingleWithProgress(task.partFile().getAbsolutePath(), partCb,
                                             remoteDir, taskId + ":p" + task.index(), requestAt);
                                     if (!ok) {
@@ -564,6 +569,7 @@ public class CloudFileHelp {
                                     }
                                 } finally {
                                     // 分片传完（或放弃）立刻删除：磁盘占用只跟"在途分片数"有关，不跟文件大小有关
+                                    PartHashes.clear();
                                     deleteTempFile(task.partFile());
                                 }
                             },

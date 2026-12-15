@@ -602,7 +602,7 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		// 逐块写入并上报实时统计（/api/live：速度 + 当前文件进度）
 		connKey := r.RemoteAddr
 		live.registerPUT(connKey, rel, r.ContentLength)
-		n, copyErr := copyReporting(f, r.Body, connKey, http.NewResponseController(w))
+		n, copyErr := receivePart(w, r, f, connKey)
 		closeErr := f.Close()
 		if copyErr == nil && r.ContentLength >= 0 && n != r.ContentLength {
 			copyErr = fmt.Errorf("incomplete body: got %d, want %d", n, r.ContentLength)
@@ -643,6 +643,9 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		st, err := f.Stat()
 		if err != nil {
 			http.Error(w, "404 Not Found", http.StatusNotFound)
+			return
+		}
+		if servePartDigest(w, r, f, st) {
 			return
 		}
 		cw := &countingWriter{ResponseWriter: w}

@@ -373,6 +373,23 @@ public class WebdavFileHelp {
         }
     }
 
+    private static final String PART_DIGEST = "X-Miback-SHA256";
+
+    /** 旧版电脑端的普通 HEAD 只返回长度。缺少摘要时保持原来的 PUT 流程。 */
+    private static boolean samePart(String path, long size, String digest) {
+        var length = Long.toString(size);
+        var request = newRequest(remoteUrl(path)).head()
+                .header("X-Miback-Part-Length", length)
+                .header("Cache-Control", "no-cache").build();
+        try (var response = getClient().newCall(request).execute()) {
+            return response.code() == 200 && length.equals(response.header("Content-Length"))
+                    && digest.equalsIgnoreCase(response.header(PART_DIGEST));
+        } catch (java.io.IOException e) {
+            LogHelp.w(TAG, "分片检查失败，将正常上传: " + path + " " + e.getMessage());
+            return false;
+        }
+    }
+
     /** 上传文件并回调进度（备份用）。
      *  非 2xx 必须抛异常：本方法返回 void，调用链（Provider.uploadWithProgress →
      *  CloudFileHelp.uploadWithProgress）以「是否抛异常」判定成败——
@@ -384,15 +401,27 @@ public class WebdavFileHelp {
 
         var fileSize = localFile.length();
 
-        mkdirs(remoteDir);
         var remotePath = (remoteDir != null && !remoteDir.isEmpty() ? remoteDir + "/" : "") + localFile.getName();
+        var paired = ConfigHelp.getString("pc_paired_addr", "");
+        var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
+        var digest = pc ? com.suileyan.upload.PartHashes.get(localFile) : null;
+        if (digest != null && samePart(remotePath, fileSize, digest)) {
+            LogHelp.i(TAG, "电脑分片 SHA-256 一致，跳过上传: " + remotePath);
+            if (cb != null) {
+                cb.onProgress(taskId, fileSize, fileSize);
+                cb.onFinish(taskId, 0, "success");
+            }
+            return;
+        }
+        // 配对电脑在 PUT 时自动创建父目录，避免每片都请求多次 MKCOL。
+        if (!pc) mkdirs(remoteDir);
         LogHelp.i(TAG, "WebDAV backup upload start: " + remotePath + " size=" + fileSize);
 
         // 第一次尝试：网络层异常（断网 / Wi-Fi 抖动 / 切到蜂窝后连不上内网）折算成 -1，留一次补救机会
         var code = -1;
         String netHint = null;
         try {
-            code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+            code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
         } catch (Exception e) {
             netHint = networkHint(e);
             LogHelp.w(TAG, "WebDAV upload 异常: " + e.getMessage()
@@ -403,7 +432,7 @@ public class WebdavFileHelp {
             // 纯网络失败：不删远端（够不着），直接再试一次
             LogHelp.w(TAG, "WebDAV upload 网络失败，重试一次: " + remotePath);
             try {
-                code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+                code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
             } catch (Exception e) {
                 var again = networkHint(e);
                 if (again != null) netHint = again;
@@ -412,8 +441,6 @@ public class WebdavFileHelp {
             }
         } else if (code != 507 && (code >= 500 || code == 409 || code == 405)) {
             // 配对电脑通过 rename 原子覆盖，删除旧文件会丢失上次成功的数据。
-            var paired = ConfigHelp.getString("pc_paired_addr", "");
-            var pc = !paired.isEmpty() && baseUrl().equalsIgnoreCase("http://" + paired + "/dav/");
             LogHelp.w(TAG, "WebDAV PUT HTTP " + code + " retry pc=" + pc + " path=" + remotePath);
             if (!pc) {
                 // 部分 NAS 需要删除同名残片才能重新 PUT。
@@ -422,7 +449,7 @@ public class WebdavFileHelp {
                 } catch (Exception ignored) {
                 }
             }
-            code = putOnce(localPath, fileSize, cb, taskId, remotePath);
+            code = putOnce(localPath, fileSize, cb, taskId, remotePath, digest);
         }
 
         if (code < 200 || code >= 300) {
@@ -473,12 +500,13 @@ public class WebdavFileHelp {
 
     /** 单次 PUT（自带输入流），返回 HTTP 码；调用方负责重试策略 */
     private static int putOnce(String localPath, long fileSize, ProgressCallback cb,
-                               String taskId, String remotePath) throws java.io.IOException {
+                               String taskId, String remotePath, String digest) throws java.io.IOException {
         // try-with-resources 保证异常时 fis 被关闭，避免文件句柄泄漏
         try (var fis = new FileInputStream(localPath)) {
             var progressBody = new ProgressRequestBody(fis, fileSize, cb, taskId);
-            var request = newRequest(remoteUrl(remotePath)).put(progressBody).build();
-            try (var resp = getClient().newCall(request).execute()) {
+            var request = newRequest(remoteUrl(remotePath)).put(progressBody);
+            if (digest != null) request.header(PART_DIGEST, digest);
+            try (var resp = getClient().newCall(request.build()).execute()) {
                 var code = resp.code();
                 // 必须消费 response body，否则 OkHttp 关闭连接时会抛出 EIO 异常
                 if (resp.body() != null) resp.body().string();
