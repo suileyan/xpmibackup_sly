@@ -162,7 +162,8 @@ func sessionsHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions, "warnings": warnings})
 }
 
-var staleTempName = regexp.MustCompile("^.+[.]mibackpart[.][1-9][0-9]*[.][1-9][0-9]*$")
+var staleTempName = regexp.MustCompile("^(.+)[.]mibackpart[.]([1-9][0-9]*)[.][1-9][0-9]*$")
+var errSessionBusy = fmt.Errorf("目录正在接收数据")
 
 type sessionCleanup struct {
 	Removed int   `json:"removed"`
@@ -172,6 +173,10 @@ type sessionCleanup struct {
 
 // 只处理选中目录的接收临时文件，不递归，不跟随链接，也不删除 .partNNNNN。
 func sessionTemps(root, rel string, now time.Time, remove bool) (sessionCleanup, error) {
+	return cleanSessionTemps(root, rel, now, remove, false)
+}
+
+func cleanSessionTemps(root, rel string, now time.Time, remove, automatic bool) (sessionCleanup, error) {
 	var result sessionCleanup
 	if !filepath.IsAbs(root) || !filepath.IsLocal(rel) || strings.ContainsAny(rel, "\\:") || filepath.ToSlash(filepath.Clean(rel)) != rel {
 		return result, fmt.Errorf("无效备份目录")
@@ -191,11 +196,14 @@ func sessionTemps(root, rel string, now time.Time, remove bool) (sessionCleanup,
 		if !staleTempName.MatchString(e.Name()) || !e.Type().IsRegular() {
 			continue
 		}
+		if automatic && !orphanReceiverTemp(e.Name()) {
+			continue
+		}
 		name := filepath.Join(dir, e.Name())
 		sessionTrack.Lock()
 		if a := sessionTrack.byDir[dir]; a != nil && a.ActiveUploads > 0 {
 			sessionTrack.Unlock()
-			return result, fmt.Errorf("目录正在接收数据")
+			return result, errSessionBusy
 		}
 		st, err := os.Lstat(name)
 		if err == nil && st.Mode().IsRegular() && st.ModTime().Before(cutoff) {

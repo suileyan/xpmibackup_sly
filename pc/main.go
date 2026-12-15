@@ -604,14 +604,22 @@ func davHandler(w http.ResponseWriter, r *http.Request, c *Config) {
 		// 临时文件 + rename：断连/中途失败不落半截文件（分片重试才不会把坏分片当有效数据）。
 		// 临时名必须唯一：固定名 "<file>.mibackpart" 在同路径并发写（重试与首次请求重叠、
 		// 或客户端重复 PUT）时会互相截断，随后 rename 找不到源文件 → 误报 500 rename failed。
-		tmp := fmt.Sprintf("%s.mibackpart.%d.%d", local, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
-		f, err := os.Create(tmp)
+		// 进程重启后 PID 和序号可能重用，避免截断已有文件或跟随同名链接。
+		var f *os.File
+		for attempts := 0; attempts < 128; attempts++ {
+			tmp := fmt.Sprintf("%s.mibackpart.%d.%d", local, os.Getpid(), atomic.AddUint64(&tmpSeq, 1))
+			f, err = os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0666)
+			if !os.IsExist(err) {
+				break
+			}
+		}
 		if err != nil {
 			logf("PUT  FAIL create %s (%v)", rel, err)
 			http.Error(w, "403 Forbidden", http.StatusForbidden)
 			return
 		}
 		// 逐块写入并上报实时统计（/api/live：速度 + 当前文件进度）
+		tmp := f.Name()
 		connKey := r.RemoteAddr
 		live.registerPUT(connKey, rel, r.ContentLength)
 		n, copyErr := receivePart(w, r, f, connKey)
@@ -1814,6 +1822,7 @@ const indexHTML = `<!DOCTYPE html>
 
  <div class="card">
   <h2>备份管理中心</h2>
+  <p class="hint">启动时及每 6 小时自动回收已退出进程遗留超过 24 小时的备份接收临时文件，跳过正在上传的目录。</p>
   <p class="hint">扫描本机备份目录，检查描述文件、结束标记和分片长度。结构检查不能证明内容可恢复。</p>
   <label><input style="width:auto" type="checkbox" id="autoMerge" onchange="toggleMerge(this)"> 收到新清单后自动合并</label>
   <p class="hint">完整副本保存到备份目录旁的同名 -merged 目录，需额外空间。保留原分片，已有副本不会覆盖。</p>
@@ -2051,6 +2060,7 @@ func main() {
 	go serveDiscovery(c)
 	go startDiscoveryKeeper()  // 局域网发现通道看守：失聪即重建
 	go startAdbMonitor(c.Port) // USB 通道后台探测：不占用控制页轮询的锁
+	go maintainReceiverTemps()
 
 	addr := ":" + strconv.Itoa(c.Port)
 	logf("mibackpc 启动：端口 %d，备份目录 %s", c.Port, rootDir)
