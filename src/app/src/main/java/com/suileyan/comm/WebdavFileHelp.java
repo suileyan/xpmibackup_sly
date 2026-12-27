@@ -115,7 +115,8 @@ public class WebdavFileHelp {
         var user = ConfigHelp.getString("webdav_user", "");
         var pass = ConfigHelp.getString("webdav_pass", "");
         if (!user.isEmpty()) {
-            builder.header("Authorization", okhttp3.Credentials.basic(user, pass));
+            // 与 mibackpc 声明的 UTF-8 一致。OkHttp 默认的 ISO-8859-1 会丢失中文。
+            builder.header("Authorization", okhttp3.Credentials.basic(user, pass, java.nio.charset.StandardCharsets.UTF_8));
         }
         return builder;
     }
@@ -154,6 +155,17 @@ public class WebdavFileHelp {
         var request = newRequest(url).method("PROPFIND", body)
                 .header("Depth", String.valueOf(depth)).build();
         try (var resp = getClient().newCall(request).execute()) {
+            if (resp.code() == 401 && depth == 0) {
+                // 仅记录状态，不输出认证头、realm 或重定向地址。
+                var auth = request.header("Authorization") == null ? "no-user"
+                        : resp.request().header("Authorization") == null ? "removed-on-redirect"
+                        : ConfigHelp.getString("webdav_pass", "").isEmpty() ? "empty-password" : "basic";
+                var challenges = resp.challenges();
+                var basic = challenges.stream().anyMatch(c -> "Basic".equalsIgnoreCase(c.scheme()));
+                var digest = challenges.stream().anyMatch(c -> "Digest".equalsIgnoreCase(c.scheme()));
+                LogHelp.w(TAG, "WebDAV 401 auth=" + auth + " challenge="
+                        + (basic ? "basic" : digest ? "digest" : challenges.isEmpty() ? "unknown" : "other"));
+            }
             if (sink != null && resp.isSuccessful() && resp.body() != null) {
                 WebdavListing.parse(resp.body().charStream(), sink);
             }
@@ -565,9 +577,9 @@ public class WebdavFileHelp {
     private static String hostOf(String url) {
         try {
             var u = java.net.URI.create(url);
-            return u.getHost() != null ? u.getHost() : url;
+            return u.getHost() != null ? u.getHost() : "unknown";
         } catch (Exception e) {
-            return url.length() > 80 ? url.substring(0, 80) + "..." : url;
+            return "unknown";
         }
     }
 
